@@ -1,0 +1,141 @@
+#!/usr/bin/env node
+// Merge queue for one repo: free fixes first, one agent at a time, merge when green.
+// decide() is pure and tested. Nothing here calls a model.
+// Env: GH_TOKEN (user token), GITHUB_REPOSITORY, HAS_CLAUDE=true|false, DRY_RUN=true|false
+import { spawnSync } from "node:child_process";
+import { appendFileSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HOUR = 3600e3;
+const MARK = /<!-- agentloop:(rerun|attempt) agent=(\S+) sha=([0-9a-f]+) -->/;
+
+// pr: {number, draft, fork, mergeable, state, sha, labels[], files[], filesTruncated, unresolved,
+//      checks: {name: "pass"|"fail"|"pending"}, notes: [{kind, agent, sha, at}], autoMerge}
+export function decide(pr, cfg, now, agents) {
+  const has = (l) => pr.labels.includes(l);
+  const no = (why) => ({ action: "skip", why });
+  if (pr.draft || pr.fork) return no("draft or fork");
+  const stop = cfg.stopLabels.find(has);
+  if (stop) return no(`label ${stop}`);
+  const docsOnly = !pr.filesTruncated && pr.files.length > 0 && pr.files.every((f) => cfg.lowRisk.some((r) => new RegExp(r).test(f)));
+  if (!has(cfg.label) && !docsOnly) return no(`no ${cfg.label} label`);
+  const locked = pr.files.find((f) => cfg.protected.some((r) => new RegExp(r).test(f)));
+  if (locked || pr.filesTruncated) return { action: "ask", why: `touches ${locked ?? "more than 100 files"}: owner merges this one` };
+
+  const req = cfg.required.map((n) => pr.checks[n] ?? "missing");
+  const failing = Object.entries(pr.checks).filter(([, s]) => s === "fail").map(([n]) => n);
+  const tries = pr.notes.filter((n) => n.kind === "attempt");
+  const last = tries.at(-1);
+  const waited = last ? now - last.at : Infinity;
+  const conflict = pr.mergeable === "CONFLICTING";
+
+  if (pr.mergeable === "UNKNOWN") return { action: "wait", why: "GitHub is still working out mergeability" };
+  if (!conflict && req.includes("pending")) return { action: "wait", why: "checks running" };
+  if (!conflict && !failing.length && req.includes("missing")) {
+    if (last && waited > cfg.waitHours * HOUR) return { action: "ask", why: "checks never ran on the agent's commit: approve the waiting workflow runs" };
+    return { action: "wait", why: "required checks have not reported" };
+  }
+  if (!conflict && !failing.length && !pr.unresolved) {
+    if (pr.state === "BEHIND") return { action: "update", why: "green but behind the base branch" };
+    return { action: "merge", why: "green, up to date, no open threads" };
+  }
+
+  // Something needs fixing. Free options first.
+  if (failing.length && !conflict && !pr.notes.some((n) => n.kind === "rerun" && n.sha === pr.sha)) return { action: "rerun", why: `re-run once: ${failing.join(", ")}` };
+  if (last && last.sha === pr.sha && waited < cfg.waitHours * HOUR) return { action: "wait", why: `${last.agent} is working on it` };
+  const next = cfg.ladder.filter((a) => agents.includes(a)).find((a) => !tries.some((t) => t.agent === a));
+  if (!next) return { action: "ask", why: tries.length ? `tried ${tries.map((t) => t.agent).join(", ")}` : "no agent is set up" };
+  const problem = conflict ? "merge conflicts with the base branch" : failing.length ? `failing checks: ${failing.join(", ")}` : `${pr.unresolved} unresolved review thread(s)`;
+  return { action: "fix", agent: next, conflict, problem, why: problem };
+}
+
+// One change per pass: a merge makes every other branch out of date, so more would be wasted runs.
+export function plan(prs, cfg, now, agents) {
+  const all = prs.map((pr) => ({ pr, ...decide(pr, cfg, now, agents) }));
+  const busy = prs.some((pr) => pr.notes.some((n) => n.kind === "attempt" && n.sha === pr.sha && now - n.at < cfg.waitHours * HOUR));
+  const acts = all.filter((d) => d.action === "ask" || d.action === "rerun");
+  const lead = all.find((d) => d.action === "merge") ?? all.find((d) => d.action === "update");
+  if (lead) acts.push(lead);
+  const fix = !busy && all.find((d) => d.action === "fix");
+  if (fix) acts.push(fix);
+  return { all, acts };
+}
+
+export function askComment(agent, d, base) {
+  const job = d.conflict ? `Merge \`${base}\` into this branch and resolve the conflicts, keeping the intent of both sides.` : `Fix this and nothing else: ${d.problem}.`;
+  return `@${agent} ${job} Keep the diff small. Do not edit workflows, hooks or tests to make a check pass. Done means \`node .agentloop/loop.mjs check\` prints \`"ok":true\`. Push to this branch; do not open a new pull request.`;
+}
+
+/* ---- GitHub side ---- */
+function gh(args, input) {
+  const r = spawnSync("gh", args, { encoding: "utf8", input, maxBuffer: 1 << 26 });
+  if (r.status !== 0) throw new Error(`gh ${args.slice(0, 3).join(" ")}: ${r.stderr.trim().slice(0, 300)}`);
+  return r.stdout;
+}
+const QUERY = `query($o:String!,$r:String!){repository(owner:$o,name:$r){pullRequests(states:OPEN,first:50,orderBy:{field:CREATED_AT,direction:ASC}){nodes{
+ number isDraft isCrossRepository mergeable mergeStateStatus headRefOid headRefName changedFiles autoMergeRequest{enabledAt}
+ labels(first:50){nodes{name}} files(first:100){nodes{path}} reviewThreads(first:100){nodes{isResolved}}
+ comments(last:100){nodes{author{login} body createdAt}}
+ commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion startedAt detailsUrl} ... on StatusContext{context state createdAt}}}}}}}}}}}`;
+
+export function normalise(n, trusted) {
+  const checks = {}, runs = {}, seen = {};
+  for (const c of n.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? []) {
+    const name = c.name ?? c.context, at = Date.parse(c.startedAt ?? c.createdAt ?? 0) || 0;
+    if (seen[name] > at) continue;
+    seen[name] = at;
+    const done = c.__typename === "CheckRun" ? (c.status === "COMPLETED" ? c.conclusion : "PENDING") : c.state;
+    checks[name] = ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(done) ? "pass" : ["PENDING", "EXPECTED", "CANCELLED", null].includes(done) ? "pending" : "fail";
+    runs[name] = /actions\/runs\/(\d+)/.exec(c.detailsUrl ?? "")?.[1];
+  }
+  return {
+    number: n.number, draft: n.isDraft, fork: n.isCrossRepository, mergeable: n.mergeable, state: n.mergeStateStatus,
+    sha: n.headRefOid, ref: n.headRefName, labels: n.labels.nodes.map((l) => l.name), files: n.files.nodes.map((f) => f.path),
+    filesTruncated: n.changedFiles > n.files.nodes.length, unresolved: n.reviewThreads.nodes.filter((t) => !t.isResolved).length,
+    checks, runs, autoMerge: !!n.autoMergeRequest,
+    notes: n.comments.nodes.filter((c) => trusted.includes(c.author?.login)).flatMap((c) => {
+      const m = MARK.exec(c.body);
+      return m ? [{ kind: m[1], agent: m[2], sha: m[3], at: Date.parse(c.createdAt) }] : [];
+    }),
+  };
+}
+
+function main() {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const loop = JSON.parse(readFileSync(join(here, "loop.json"), "utf8"));
+  const cfg = loop.merge, repo = process.env.GITHUB_REPOSITORY, dry = process.env.DRY_RUN === "true";
+  const [o, r] = repo.split("/");
+  const me = JSON.parse(gh(["api", "user"])).login;
+  const agents = cfg.ladder.filter((a) => a !== "claude" || process.env.HAS_CLAUDE === "true");
+  const data = JSON.parse(gh(["api", "graphql", "-f", `query=${QUERY}`, "-f", `o=${o}`, "-f", `r=${r}`]));
+  const prs = data.data.repository.pullRequests.nodes.map((n) => normalise(n, [me]));
+  const { all, acts } = plan(prs, cfg, Date.now(), agents);
+  const R = ["--repo", repo];
+  const comment = (n, body) => gh(["pr", "comment", String(n), ...R, "--body-file", "-"], body);
+  const mark = (kind, agent, sha) => `\n\n<!-- agentloop:${kind} agent=${agent} sha=${sha} -->`;
+  const log = [];
+  for (const a of acts) {
+    const n = String(a.pr.number);
+    log.push({ pr: a.pr.number, action: a.action, agent: a.agent, why: a.why });
+    if (dry) continue;
+    try {
+      if (a.action === "merge") gh(["pr", "merge", n, ...R, "--squash", "--match-head-commit", a.pr.sha]);
+      if (a.action === "update") gh(["pr", "update-branch", n, ...R]);
+      if (a.action === "ask") gh(["pr", "edit", n, ...R, "--add-label", "needs-dt"]), comment(n, `Automation stopped here: ${a.why}.`);
+      if (a.action === "rerun") {
+        const ids = new Set(Object.entries(a.pr.checks).filter(([, s]) => s === "fail").map(([k]) => a.pr.runs[k]).filter(Boolean));
+        comment(n, `Re-running the failed checks once before asking an agent.${mark("rerun", "none", a.pr.sha)}`);
+        for (const id of ids) gh(["run", "rerun", id, ...R, "--failed"]);
+      }
+      if (a.action === "fix") {
+        const text = a.agent === "claude" ? `Trying a small Claude run for this: ${a.problem}.` : askComment(a.agent, a, loop.base);
+        comment(n, text + mark("attempt", a.agent, a.pr.sha));
+        if (a.agent === "claude" && process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `claude=true\nref=${a.pr.ref}\nsha=${a.pr.sha}\n`);
+      }
+    } catch (e) { log.at(-1).error = e.message; process.exitCode = 1; }
+  }
+  console.log(JSON.stringify({ dry, open: prs.length, acted: log }));
+  if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, ["| PR | Decision | Why |", "|---|---|---|", ...all.map((d) => `| #${d.pr.number} | ${d.action}${d.agent ? ` (${d.agent})` : ""} | ${d.why} |`)].join("\n") + "\n");
+}
+if (process.argv[1] === fileURLToPath(import.meta.url)) main();

@@ -1,0 +1,2 @@
+#!/bin/sh
+exec node .agentloop/loop.mjs commit-msg "$1"

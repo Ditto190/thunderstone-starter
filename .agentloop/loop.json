@@ -1,0 +1,162 @@
+{
+  "version": 1,
+  "base": "main",
+  "limits": {
+    "openPrs": 3,
+    "changedLines": 600,
+    "fileKb": 1024
+  },
+  "fast": [
+    {
+      "id": "loop-tests",
+      "match": "^\\.agentloop/",
+      "cmd": [
+        "node",
+        "--test",
+        ".agentloop/loop.test.mjs",
+        ".agentloop/merge.test.mjs"
+      ]
+    },
+    {
+      "id": "shell-syntax",
+      "match": "\\.sh$",
+      "cmd": [
+        "bash",
+        "-n",
+        "{file}"
+      ]
+    },
+    {
+      "id": "node-syntax",
+      "match": "\\.(mjs|cjs|js)$",
+      "cmd": [
+        "node",
+        "--check",
+        "{file}"
+      ]
+    },
+    {
+      "id": "ruff",
+      "match": "\\.py$",
+      "cmd": [
+        "ruff",
+        "check",
+        "{files}"
+      ],
+      "optional": true
+    },
+    {
+      "id": "actionlint",
+      "match": "^\\.github/workflows/.*\\.ya?ml$",
+      "cmd": [
+        "actionlint",
+        "{files}"
+      ],
+      "optional": true
+    }
+  ],
+  "full": [
+    {
+      "id": "test",
+      "cmd": [
+        "npm",
+        "test"
+      ],
+      "timeoutSec": 600
+    },
+    {
+      "id": "gitleaks",
+      "cmd": [
+        "gitleaks",
+        "git",
+        "--no-banner",
+        "--redact",
+        "."
+      ],
+      "optional": true,
+      "timeoutSec": 300
+    }
+  ],
+  "tiers": {
+    "simple": "claude-haiku",
+    "build": "claude-sonnet",
+    "bulk": "grok",
+    "cloud": "cursor"
+  },
+  "agents": {
+    "claude-haiku": [
+      "claude",
+      "-p",
+      "{prompt}",
+      "--model",
+      "haiku",
+      "--max-turns",
+      "15",
+      "--permission-mode",
+      "acceptEdits",
+      "--output-format",
+      "json"
+    ],
+    "claude-sonnet": [
+      "claude",
+      "-p",
+      "{prompt}",
+      "--model",
+      "sonnet",
+      "--max-turns",
+      "40",
+      "--permission-mode",
+      "acceptEdits",
+      "--output-format",
+      "json"
+    ],
+    "grok": [
+      "grok",
+      "-p",
+      "{prompt}",
+      "--output-format",
+      "json"
+    ],
+    "cursor": [
+      "agent",
+      "-p",
+      "{prompt}",
+      "--output-format",
+      "json"
+    ]
+  },
+  "merge": {
+    "label": "automerge",
+    "required": [
+      "validate",
+      "hygiene",
+      "gitleaks"
+    ],
+    "ladder": [
+      "copilot",
+      "claude"
+    ],
+    "waitHours": 6,
+    "stopLabels": [
+      "needs-dt",
+      "blocked",
+      "no-auto-fix",
+      "agent:wip"
+    ],
+    "lowRisk": [
+      "^docs/(?!.*(AGENTS|CLAUDE|SKILL)\\.md$).*\\.md$",
+      "^CHANGELOG\\.md$"
+    ],
+    "protected": [
+      "^\\.github/",
+      "^\\.husky/",
+      "^\\.githooks/",
+      "^\\.agentloop/",
+      "^\\.claude/",
+      "^\\.cursor/hooks",
+      "^scripts/(validate|check-hygiene)\\.sh$",
+      "^package(-lock)?\\.json$",
+      "^SECURITY\\.md$"
+    ]
+  }
+}
