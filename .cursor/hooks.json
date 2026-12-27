@@ -51,10 +51,10 @@
     ],
     "beforeShellExecution": [
       {
-        "command": "node .cursor/hooks/commit-gate.mjs",
-        "matcher": "git(\\s+|\\.exe\\s+)commit|checkpoint\\.sh|ALLOW_LOCAL_COMMITS=1",
+        "command": "node .agentloop/loop.mjs guard cursor",
+        "matcher": "git|HUSKY",
         "failClosed": false,
-        "timeout": 20
+        "timeout": 5
       }
     ]
   }

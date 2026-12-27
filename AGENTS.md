@@ -17,6 +17,18 @@ Read this file, the assigned brief and current status only.
 - Prefer deterministic CLI tools and APIs over browser clicking.
 - Skills catalogue: load `catalogue/llms.txt` or run `node scripts/suggest-skills.mjs "<task>"` first; Read a skill's `SKILL.md` only on demand.
 
+## Push, pull and commit
+
+Use `node .agentloop/loop.mjs <command>`. Every command prints one JSON line; on failure, follow its `next` field.
+
+- Start: `git switch -c type/short-name`, then `loop.mjs status`.
+- Commit often. The commit hook checks staged files only.
+- Before pushing: `loop.mjs pull` merges the base branch. Never rebase or force-push a pushed branch.
+- `git push` runs the full suite once per commit. Do not run the suite by hand as well.
+- `loop.mjs pr` opens the PR. If it reports `open-pr-limit`, finish an open PR first.
+- People and outside coordinators can delegate with `loop.mjs handoff simple "<goal>" <files> --run`. The suite decides whether it is done. Inside an agent session, do the work directly.
+- Automatic merge: only the owner adds the `automerge` label. Changes to workflows, hooks or gates are always merged by the owner.
+
 ## Agent collection KPIs
 - Baseline collection: one investigator, one implementer, one verifier before adding agents (`docs/adr-agent-collection-kpis.md`).
 - Handoff receipts: `docs/handoff-protocol.md`, `scripts/handoff-receipt.sh`; hooks log to `.cursor/hooks/state/collection-metrics.jsonl`.

@@ -1,0 +1,50 @@
+name: Agentloop merge
+# Merges green PRs one at a time and asks one agent for help only after the free fixes fail.
+# Decisions: .agentloop/merge.mjs (no model calls). Settings: "merge" in .agentloop/loop.json.
+#
+# A manual dry run needs only AGENT_TOKEN. Real changes stay off until the owner sets:
+#   variable AGENTLOOP_MERGE = on
+#   secret   AGENT_TOKEN              fine-grained user token for this repo: contents, pull requests, issues, actions (write).
+#                                     GITHUB_TOKEN cannot do this job: its pushes start no checks and Copilot ignores its comments.
+#   secret   CLAUDE_CODE_OAUTH_TOKEN  optional, from `claude setup-token`; without it the Claude step is skipped.
+# The Claude step runs in agentloop-repair.yml, apart from this token.
+# No new cron: it follows the existing daily sweep.
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] checks out and runs default-branch code only, never PR code
+    workflows: ["Starter validation", "Security", "PR autopipeline state", "PR autopipeline sweep"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Show decisions, change nothing
+        type: boolean
+        default: true
+permissions: {}
+concurrency:
+  group: agentloop-merge
+  cancel-in-progress: false
+jobs:
+  decide:
+    # The state workflow also runs for every review event; only PR events (such as a new label) matter here.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.dry_run) ||
+      vars.AGENTLOOP_MERGE == 'on' &&
+      (github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.name != 'PR autopipeline state' ||
+      github.event.workflow_run.event == 'pull_request')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Decide and act
+        env:
+          GH_TOKEN: ${{ secrets.AGENT_TOKEN }}
+          HAS_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then echo "::error::AGENT_TOKEN is not set"; exit 1; fi
+          node .agentloop/merge.mjs

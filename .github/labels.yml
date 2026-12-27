@@ -16,6 +16,7 @@
 - {name: "sev:major",    color: "d93f0b", description: "Broken, no workaround"}
 - {name: "sev:minor",    color: "fbca04", description: "Workaround exists"}
 - {name: "sev:trivial",  color: "c2e0c6", description: "Cosmetic"}
+- {name: automerge,     color: "0e8a16", description: "Merge when green; agents may repair it"}
 - {name: "agent:queued", color: "5319e7", description: "Pipeline: unresolved threads or branch behind; Git-Scout picks up"}
 - {name: "agent:batch-due", color: "5319e7", description: "Pipeline: batch threshold or daily cutoff reached; Git-Scout fixes now"}
 - {name: "agent:fixing", color: "5319e7", description: "Pipeline: CLI worker running in a worktree"}
