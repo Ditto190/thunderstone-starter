@@ -131,7 +131,7 @@ function main() {
       if (a.action === "fix") {
         const text = a.agent === "claude" ? `Trying a small Claude run for this: ${a.problem}.` : askComment(a.agent, a, loop.base);
         comment(n, text + mark("attempt", a.agent, a.pr.sha));
-        if (a.agent === "claude" && process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `claude=true\nref=${a.pr.ref}\nsha=${a.pr.sha}\n`);
+        if (a.agent === "claude") gh(["workflow", "run", "agentloop-repair.yml", ...R, "-f", `ref=${a.pr.ref}`, "-f", `sha=${a.pr.sha}`]);
       }
     } catch (e) { log.at(-1).error = e.message; process.exitCode = 1; }
   }
