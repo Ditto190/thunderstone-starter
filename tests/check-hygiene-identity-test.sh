@@ -73,6 +73,20 @@ commit_as "$coderabbit_repo" \
   "fix: review follow-up"
 expect_pass "github app author and committer" "$coderabbit_repo"
 
+copilot_repo="$TMP_BASE/copilot"
+init_repo "$copilot_repo"
+commit_as "$copilot_repo" \
+  "copilot-swe-agent[bot]" "198982749+Copilot@users.noreply.github.com" \
+  "GitHub" "$github_committer_email" "copilot cloud agent"
+expect_pass "copilot cloud agent with GitHub committer" "$copilot_repo"
+
+fake_copilot_repo="$TMP_BASE/fake-copilot"
+init_repo "$fake_copilot_repo"
+commit_as "$fake_copilot_repo" \
+  "copilot-swe-agent[bot]" "1+Copilot@users.noreply.github.com" \
+  "GitHub" "$github_committer_email" "copilot name on another account"
+expect_fail "copilot address with a different account id" "$fake_copilot_repo"
+
 spoof_repo="$TMP_BASE/spoof"
 init_repo "$spoof_repo"
 spoof_email="$(printf '%s@%s.%s' "dependabot" "personal" "example")"

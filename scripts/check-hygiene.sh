@@ -52,7 +52,8 @@ done < <(git ls-files -z)
 # Those commits are already on published branches and cannot be rewritten. Accept that
 # GitHub-assigned address only; a display name ending in [bot] is not enough on its own.
 alias_name="Ditto190"
-bot_email='^[0-9]+\+[^@[:space:]]+\[bot\]@users\.noreply\.github\.com$'
+# Copilot cloud agent has no [bot] suffix in its address, so its exact GitHub-assigned id is listed.
+bot_email='^([0-9]+\+[^@[:space:]]+\[bot\]|198982749\+Copilot)@users\.noreply\.github\.com$'
 while IFS='|' read -r sha an ae cn ce subj; do
   # GitHub's synthetic PR merge commit uses the profile display name. Skip it only when its SHA is the
   # one Actions checked out (GITHUB_SHA), so a look-alike commit elsewhere in history can't bypass the check.
