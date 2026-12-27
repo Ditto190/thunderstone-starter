@@ -3,7 +3,7 @@
 // No dependencies, no LLM calls. Output is one JSON line, so agents read little.
 // Commands: status pull pre-commit commit-msg pre-push check ci pr handoff guard stop edited stats install
 import { spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -83,7 +83,7 @@ function preCommit(cfg) {
 
   const env = files.filter((f) => /(^|\/)\.env(\.(local|production|development))?$/.test(f));
   if (env.length) fail({ stage: "pre-commit", check: "env-file", files: env, next: "git restore --staged <file>, then add it to .gitignore" });
-  const big = files.filter((f) => existsSync(join(ROOT, f)) && statSync(join(ROOT, f)).size > cfg.limits.fileKb * 1024);
+  const big = files.filter((f) => +git(["cat-file", "-s", `:${f}`]).out > cfg.limits.fileKb * 1024);
   if (big.length) fail({ stage: "pre-commit", check: "file-size", files: big, limitKb: cfg.limits.fileKb });
 
   let file = "", no = 0;
@@ -94,6 +94,12 @@ function preCommit(cfg) {
     if (h) { no = +h[1]; continue; }
     if (!l.startsWith("+")) continue;
     for (const [id, re] of SECRETS) if (re.test(l)) hits.push(`${file}:${no} [${id}]`);
+    // Repo rules from loop.json. "allow" is matched against the text that hit, so placeholders can pass.
+    for (const c of cfg.content ?? []) {
+      if (c.skip?.includes(file)) continue;
+      const found = [...l.slice(1).matchAll(new RegExp(c.match, "g"))].some((m) => !(c.allow && new RegExp(c.allow).test(m[0])));
+      if (found) hits.push(`${file}:${no} [${c.id}]`);
+    }
     if (/^\+(<{7} |>{7} )/.test(l)) hits.push(`${file}:${no} [merge-marker]`);
     no++;
   }
@@ -124,12 +130,29 @@ function preCommit(cfg) {
   pass({ stage: "pre-commit", files: files.length, sec, ...(skipped.length && { skipped }) });
 }
 
-// Full checks run once per exact source tree. Same tree + same check list = cached pass.
-function fullChecks(cfg, stage, useCache) {
-  const isDirty = dirty();
-  const key = createHash("sha256").update(git(["rev-parse", "HEAD^{tree}"]).out + JSON.stringify(cfg.full)).digest("hex").slice(0, 32);
+// The tree of everything on disk (tracked and untracked, minus ignored), without touching the real index.
+function workTree() {
+  const idx = join(stateDir(), `index-${process.pid}`);
+  const env = { ...process.env, GIT_INDEX_FILE: idx };
+  git(["read-tree", "HEAD"], { env });
+  git(["add", "-A"], { env });
+  const t = git(["write-tree"], { env }).out;
+  rmSync(idx, { force: true });
+  return t;
+}
+// Full checks run once per commit (history matters: identity and secret scans read it), or once per
+// on-disk state for the Stop hook. A pass that skipped a tool is dropped when that tool appears.
+function fullChecks(cfg, stage, useCache, state = "") {
+  const isDirty = !state && dirty();
+  const key = createHash("sha256").update((state || git(["rev-parse", "HEAD"]).out) + JSON.stringify(cfg.full)).digest("hex").slice(0, 32);
   const mark = join(stateDir(), "pass", key);
-  if (useCache && !isDirty && existsSync(mark)) { ledger({ op: stage, cached: true, sec: 0 }); return { cached: true, sec: 0 }; }
+  if (useCache && !isDirty && existsSync(mark)) {
+    const was = JSON.parse(readFileSync(mark, "utf8")).skipped;
+    if (!cfg.full.some((c) => was.includes(c.id) && !run([c.cmd[0], "--version"], 10).missing)) {
+      ledger({ op: stage, cached: true, sec: 0 });
+      return { cached: true, sec: 0, ...(was.length && { skipped: was }) };
+    }
+  }
   let sec = 0;
   const skipped = [];
   for (const c of cfg.full) {
@@ -144,7 +167,7 @@ function fullChecks(cfg, stage, useCache) {
     }
   }
   sec = +sec.toFixed(1);
-  if (!isDirty) writeFileSync(mark, new Date().toISOString());
+  if (!isDirty) writeFileSync(mark, JSON.stringify({ skipped }));
   ledger({ op: stage, sec });
   return { cached: false, sec, ...(skipped.length && { skipped }), ...(isDirty && { note: "uncommitted files present: result not cached" }) };
 }
@@ -162,7 +185,12 @@ function prePush(cfg) {
   const refs = lines(readFileSync(0, "utf8")).map((l) => l.split(" ")).filter(([, sha]) => sha && !ZERO.test(sha));
   const heads = refs.filter(([, , remote]) => remote?.startsWith("refs/heads/"));
   if (heads.some(([, , remote]) => remote === `refs/heads/${cfg.base}`)) fail({ stage: "pre-push", check: "branch", why: `no direct pushes to ${cfg.base}`, next: "push a branch, then: node .agentloop/loop.mjs pr" });
-  if (!heads.length) pass({ stage: "pre-push", note: "no branch commits to check" });
+  // A tag may only publish commits that are already on the remote, or the commit under test.
+  const at = git(["rev-parse", "HEAD"]).out;
+  const tags = refs.filter(([, , remote]) => remote?.startsWith("refs/tags/")).map(([, sha]) => git(["rev-parse", `${sha}^{commit}`]).out);
+  const fresh = tags.filter((c) => !git(["branch", "-r", "--contains", c]).out);
+  if (fresh.some((c) => c !== at)) fail({ stage: "pre-push", check: "tag", why: "the tag points at commits that were never pushed or tested", next: "push the branch first" });
+  if (!heads.length && !fresh.length) pass({ stage: "pre-push", note: "nothing new to check" });
   if (dirty()) fail({ stage: "pre-push", check: "clean-tree", why: "uncommitted files would be tested but not pushed", next: "commit them, or git stash -u" });
   const head = git(["rev-parse", "HEAD"]).out;
   if (heads.some(([, sha]) => sha !== head)) fail({ stage: "pre-push", check: "head", why: "pushing a branch that is not checked out, so it cannot be tested", next: "git switch <branch> first" });
@@ -236,19 +264,71 @@ function handoff(cfg, args) {
   const id = createHash("sha256").update(JSON.stringify(brief)).digest("hex").slice(0, 10);
   const dir = join(stateDir(), "handoff");
   mkdirSync(dir, { recursive: true });
-  if (existsSync(join(dir, `${id}.done`))) pass({ stage: "handoff", id, note: "already completed; not run again" });
+  const done = join(dir, `${id}.done`), lock = join(dir, `${id}.lock`);
+  // Finished means finished for this exact state: a revert or a later edit makes it a new job.
+  if (existsSync(done) && readFileSync(done, "utf8") === workTree()) pass({ stage: "handoff", id, note: "already completed; not run again" });
   writeFileSync(join(dir, `${id}.json`), JSON.stringify(brief, null, 1));
   const cmd = cfg.agents[agent].map((a) => (a === "{prompt}" ? `Do this task. Reply with only the JSON in "reply".\n${JSON.stringify(brief)}` : a));
   if (!go) pass({ stage: "handoff", id, agent, brief: join(dir, `${id}.json`), next: "repeat with --run to send it" });
+  if (process.env.CURSOR_AGENT) fail({ stage: "handoff", id, why: "already inside a Cursor agent: do the work here, do not start another agent" });
+  try { writeFileSync(lock, String(process.pid), { flag: "wx" }); } catch {
+    let alive = true;
+    try { process.kill(+readFileSync(lock, "utf8"), 0); } catch (e) { alive = e.code === "EPERM"; }
+    if (alive) fail({ stage: "handoff", id, why: "the same job is already running" });
+    writeFileSync(lock, String(process.pid));
+  }
+  process.on("exit", () => rmSync(lock, { force: true }));
   const r = run(cmd, 1800);
   ledger({ op: "handoff", id, agent, sec: r.sec, failed: r.code !== 0 });
   const out = join(dir, `${id}.out`);
   writeFileSync(out, r.out);
   if (r.code !== 0) fail({ stage: "handoff", id, agent, exit: r.code, why: r.missing ? `${cmd[0]} not installed` : undefined, tail: tail(r.out, 5) });
+  const said = [...r.out.matchAll(/\\*"status\\*"\s*:\s*\\*"(done|blocked)/g)].at(-1)?.[1];
+  if (said !== "done") fail({ stage: "handoff", id, agent, why: said ? "the agent reported it is blocked" : "the agent did not report a result", out });
   // The agent's word is not proof: the same check a push runs decides.
   const check = fullChecks(cfg, "handoff-check", false);
-  writeFileSync(join(dir, `${id}.done`), "");
+  writeFileSync(done, workTree());
   pass({ stage: "handoff", id, agent, sec: r.sec, check, out });
+}
+
+// Splits a shell line into commands of plain words: quotes removed, separators only outside quotes.
+function words(line) {
+  const cmds = [[]];
+  let w = "", open = false, q = "";
+  const end = () => { if (open) cmds.at(-1).push(w); w = ""; open = false; };
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (q) { if (ch === q) q = ""; else if (ch === "\\" && q === '"') w += line[++i] ?? ""; else w += ch; continue; }
+    if (ch === "'" || ch === '"') { q = ch; open = true; } else if (ch === "\\") { if (line[i + 1] !== "\n") { w += line[i + 1] ?? ""; open = true; } i++; } else if (";&|\n()`".includes(ch)) { end(); cmds.push([]); } else if (/\s/.test(ch)) end(); else { w += ch; open = true; }
+  }
+  end();
+  return cmds.filter((c) => c.length);
+}
+const VALUE = { commit: ["-m", "--message", "-F", "--file", "-C", "-c", "--author", "--date", "-t"], push: ["-o", "--push-option", "--repo", "--receive-pack"], merge: ["-m", "-F", "-s", "-X"] };
+function bypass(line, base, depth = 0) {
+  for (const cmd of words(line)) {
+    if (cmd.some((x) => /^HUSKY=0$/.test(x) || /^(core\.hooksPath)(=|$)/i.test(x) || /^GIT_CONFIG_(KEY|VALUE)_\d+=.*hooksPath/i.test(x))) return "turning hooks off is not allowed";
+    const sh = cmd.findIndex((x) => /(^|\/)(ba|z|da)?sh$/.test(x));
+    const inner = sh >= 0 ? cmd.findIndex((x, i) => i > sh && /^-\w*c$/.test(x)) : -1;
+    if (inner > 0 && cmd[inner + 1] && depth < 3) { const r = bypass(cmd[inner + 1], base, depth + 1); if (r) return r; }
+    const g = cmd.findIndex((x) => /(^|[\\/])git(\.exe)?$/.test(x));
+    if (g < 0) continue;
+    let i = g + 1;
+    while (i < cmd.length && cmd[i].startsWith("-")) i += ["-c", "-C", "--git-dir", "--work-tree"].includes(cmd[i]) ? 2 : 1;
+    const verb = cmd[i], takes = VALUE[verb];
+    if (!takes) continue;
+    const args = [];
+    for (let k = i + 1; k < cmd.length; k++) { args.push(cmd[k]); if (takes.includes(cmd[k]) || (verb === "commit" && /^-[a-zA-Z]*m$/.test(cmd[k]))) k++; }
+    // In "-am", letters before m are flags; anything after m is the message.
+    const flag = (x, f) => /^-[a-zA-Z]/.test(x) && x.slice(1).split(/[mFCct]/)[0].includes(f);
+    if (args.some((x) => /^--no-v/.test(x))) return "--no-verify skips the checks";
+    if (verb === "commit" && args.some((x) => flag(x, "n"))) return "git commit -n skips the checks";
+    if (verb === "push") {
+      if (args.some((x) => /^--(force|mirror)/.test(x) || /^-[a-zA-Z]*f/.test(x) || /^\+./.test(x))) return "no force-push: use loop.mjs pull, which merges";
+      if (args.some((x) => !x.startsWith("-") && [base, `refs/heads/${base}`].includes(x.split(":").at(-1)))) return `no direct push to ${base}`;
+    }
+  }
+  return "";
 }
 
 // Pre-tool hook for Claude Code (exit 2 blocks) and Cursor (JSON permission).
@@ -256,22 +336,12 @@ function guard(cfg, flavour) {
   let call = {};
   try { call = JSON.parse(readFileSync(0, "utf8") || "{}"); } catch { /* unreadable payload: allow */ }
   const c = String(call.tool_input?.command ?? call.command ?? "");
-  // Quoted text (commit messages) is not a flag.
-  const bare = c.replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, "Q");
-  const g = "\\bgit(?:\\.exe)?\\b[^;&|\\n]*?\\s";
-  const rules = [
-    [new RegExp(`${g}(commit|push|merge)\\b[^;&|\\n]*\\s--no-verify\\b`), "--no-verify skips the checks"],
-    [new RegExp(`${g}commit\\b[^;&|\\n]*\\s-[a-zA-Z]*n[a-zA-Z]*(\\s|$)`), "git commit -n skips the checks"],
-    [/\bHUSKY=0\b|core\.hooksPath/i, "turning hooks off is not allowed"],
-    [new RegExp(`${g}push\\b[^;&|\\n]*\\s(--force(-with-lease)?\\b|-f\\b|\\+\\S)`), "no force-push: use loop.mjs pull, which merges"],
-    [new RegExp(`${g}push\\b[^;&|\\n]*\\s(\\S+:)?(refs/heads/)?${cfg.base}(\\s|$)`), `no direct push to ${cfg.base}`],
-  ];
-  const hit = rules.find(([re]) => re.test(bare));
+  const why = bypass(c, cfg.base);
   if (flavour === "cursor") {
-    console.log(JSON.stringify(hit ? { permission: "deny", user_message: hit[1], agent_message: hit[1] } : { permission: "allow" }));
+    console.log(JSON.stringify(why ? { permission: "deny", user_message: why, agent_message: why } : { permission: "allow" }));
     process.exit(0);
   }
-  if (hit) { console.error(hit[1]); process.exit(2); }
+  if (why) { console.error(why); process.exit(2); }
   process.exit(0);
 }
 
@@ -281,9 +351,11 @@ const hookInput = () => { try { return JSON.parse(readFileSync(0, "utf8") || "{}
 function stopHook(cfg) {
   if (hookInput().stop_hook_active) process.exit(0);
   const ref = `origin/${cfg.base}`;
-  if (branch() === cfg.base || dirty() || !hasRef(ref) || git(["diff", "--quiet", `${ref}...HEAD`]).ok) process.exit(0);
+  if (!hasRef(ref)) process.exit(0);
+  const state = workTree(); // uncommitted work counts: that is how a task usually ends
+  if (state === git(["rev-parse", `${git(["merge-base", ref, "HEAD"]).out}^{tree}`]).out) process.exit(0);
   failCode = 2;
-  fullChecks(cfg, "stop", true);
+  fullChecks(cfg, "stop", true, state);
   process.exit(0);
 }
 // Claude Code PostToolUse hook: syntax-check the file that was just edited.

@@ -18,10 +18,11 @@ export function decide(pr, cfg, now, agents) {
   if (pr.draft || pr.fork) return no("draft or fork");
   const stop = pr.labels.find((l) => cfg.stopLabels.some((s) => l === s || l.startsWith(`${s}:`)));
   if (stop) return no(`label ${stop}`);
-  const docsOnly = !pr.filesTruncated && pr.files.length > 0 && pr.files.every((f) => cfg.lowRisk.some((r) => new RegExp(r).test(f)));
-  if (!has(cfg.label) && !docsOnly) return no(`no ${cfg.label} label`);
+  if (!has(cfg.label)) return no(`no ${cfg.label} label`);
   const locked = pr.files.find((f) => cfg.protected.some((r) => new RegExp(r).test(f)));
   if (locked || pr.filesTruncated) return { action: "ask", why: `touches ${locked ?? "more than 100 files"}: owner merges this one` };
+
+  if (pr.truncated) return { action: "ask", why: "too many checks or review threads to read in full" };
 
   const req = cfg.required.map((n) => pr.checks[n] ?? "missing");
   const failing = Object.entries(pr.checks).filter(([, s]) => s === "fail").map(([n]) => n);
@@ -37,16 +38,19 @@ export function decide(pr, cfg, now, agents) {
     return { action: "wait", why: "required checks have not reported" };
   }
   if (!conflict && !failing.length && !pr.unresolved) {
+    if (Object.values(pr.checks).includes("pending")) return { action: "wait", why: "other checks still running" };
     if (pr.state === "BEHIND") return { action: "update", why: "green but behind the base branch" };
     if (["CLEAN", "HAS_HOOKS"].includes(pr.state)) return { action: "merge", why: "green, up to date, no open threads" };
-    if (pr.state === "UNSTABLE" || Object.values(pr.checks).includes("pending")) return { action: "wait", why: "other checks still running" };
+    if (pr.state === "UNSTABLE") return { action: "wait", why: "other checks still running" };
     return { action: "ask", why: `checks are green but GitHub reports ${pr.state}` };
   }
 
   // Something needs fixing. Free options first.
   if (failing.length && !conflict && !pr.notes.some((n) => n.kind === "rerun" && n.sha === pr.sha)) return { action: "rerun", why: `re-run once: ${failing.join(", ")}` };
   if (last && last.sha === pr.sha && waited < cfg.waitHours * HOUR) return { action: "wait", why: `${last.agent} is working on it` };
-  const next = cfg.ladder.filter((a) => agents.includes(a)).find((a) => !tries.some((t) => t.agent === a));
+  // The Claude job repairs conflicts and tests; it does not read review comments.
+  const threadsOnly = !conflict && !failing.length;
+  const next = cfg.ladder.filter((a) => agents.includes(a) && !(threadsOnly && a === "claude")).find((a) => !tries.some((t) => t.agent === a));
   if (!next) return { action: "ask", why: tries.length ? `tried ${tries.map((t) => t.agent).join(", ")}` : "no agent is set up" };
   const problem = conflict ? "merge conflicts with the base branch" : failing.length ? `failing checks: ${failing.join(", ")}` : `${pr.unresolved} unresolved review thread(s)`;
   return { action: "fix", agent: next, conflict, problem, why: problem };
@@ -77,14 +81,14 @@ function gh(args, input) {
 }
 const QUERY = `query($o:String!,$r:String!){repository(owner:$o,name:$r){pullRequests(states:OPEN,first:50,orderBy:{field:CREATED_AT,direction:ASC}){nodes{
  number isDraft isCrossRepository mergeable mergeStateStatus headRefOid headRefName changedFiles autoMergeRequest{enabledAt}
- labels(first:50){nodes{name}} files(first:100){nodes{path}} reviewThreads(first:100){nodes{isResolved}}
+ labels(first:50){nodes{name}} files(first:100){nodes{path}} reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}}
  comments(last:100){nodes{author{login} body createdAt}}
- commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion startedAt detailsUrl} ... on StatusContext{context state createdAt}}}}}}}}}}}`;
+ commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename ... on CheckRun{name status conclusion startedAt detailsUrl} ... on StatusContext{context state createdAt}}}}}}}}}}}`;
 
 export function normalise(n, trusted, required) {
   const checks = {}, runs = {}, seen = {};
   for (const c of n.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? []) {
-    const name = c.name ?? c.context, at = Date.parse(c.startedAt ?? c.createdAt ?? 0) || 0;
+    const name = c.name ?? c.context, at = Date.parse(c.startedAt ?? c.createdAt) || Infinity; // queued runs have no start time yet: newest
     if (seen[name] > at) continue;
     seen[name] = at;
     const done = c.__typename === "CheckRun" ? (c.status === "COMPLETED" ? c.conclusion : "PENDING") : c.state;
@@ -97,6 +101,7 @@ export function normalise(n, trusted, required) {
     number: n.number, draft: n.isDraft, fork: n.isCrossRepository, mergeable: n.mergeable, state: n.mergeStateStatus,
     sha: n.headRefOid, ref: n.headRefName, labels: n.labels.nodes.map((l) => l.name), files: n.files.nodes.map((f) => f.path),
     filesTruncated: n.changedFiles > n.files.nodes.length, unresolved: n.reviewThreads.nodes.filter((t) => !t.isResolved).length,
+    truncated: !!(n.reviewThreads.pageInfo?.hasNextPage || n.commits.nodes[0]?.commit.statusCheckRollup?.contexts.pageInfo?.hasNextPage),
     checks, runs, autoMerge: !!n.autoMergeRequest,
     notes: n.comments.nodes.filter((c) => trusted.includes(c.author?.login)).flatMap((c) => {
       const m = MARK.exec(c.body);

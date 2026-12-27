@@ -143,10 +143,6 @@
       "no-auto-fix",
       "agent:wip"
     ],
-    "lowRisk": [
-      "^docs/(?!.*(AGENTS|CLAUDE|SKILL)\\.md$).*\\.md$",
-      "^CHANGELOG\\.md$"
-    ],
     "protected": [
       "^\\.github/",
       "^\\.husky/",
@@ -158,5 +154,50 @@
       "^package(-lock)?\\.json$",
       "^SECURITY\\.md$"
     ]
-  }
+  },
+  "content": [
+    {
+      "id": "absolute-home-path",
+      "match": "(^|[\\s=(:`]|[\\s=(][\\\"'])/(home|Users|root)/[A-Za-z0-9_.-]+",
+      "skip": [
+        "scripts/check-hygiene.sh"
+      ]
+    },
+    {
+      "id": "absolute-workspace-path",
+      "match": "(^|[\\s=(:`]|[\\s=(][\\\"'])/workspace(/|[\\s\\\"'`]|$)",
+      "skip": [
+        "scripts/check-hygiene.sh"
+      ]
+    },
+    {
+      "id": "windows-drive-path",
+      "match": "(^|[^A-Za-z])[A-Za-z]:\\\\[A-Za-z0-9_.-]",
+      "skip": [
+        "scripts/check-hygiene.sh"
+      ]
+    },
+    {
+      "id": "email-address",
+      "match": "[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,}",
+      "allow": "@(users\\.noreply\\.github\\.com|noreply\\.github\\.com|example\\.(com|org|net))$",
+      "skip": [
+        "scripts/check-hygiene.sh"
+      ]
+    },
+    {
+      "id": "generic-api-key",
+      "match": "(sk|xai|crsr|key)[-_][A-Za-z0-9_-]{20,}",
+      "skip": [
+        "scripts/check-hygiene.sh"
+      ]
+    },
+    {
+      "id": "credential-assignment",
+      "match": "(api[_-]?key|API[_-]?KEY|secret|SECRET|token|TOKEN|passw(or)?d|PASSW(OR)?D)[A-Za-z_]*\\s*[=:]\\s*[\\\"']?[A-Za-z0-9/+_-]{20,}",
+      "skip": [
+        "scripts/check-hygiene.sh"
+      ]
+    }
+  ]
 }

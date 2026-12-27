@@ -13,15 +13,21 @@ const go = (o, agents = ALL) => decide(mk(o), cfg, NOW, agents);
 const rerun = { kind: "rerun", agent: "none", sha: "aaa", at: NOW - H };
 const tried = (agent, sha = "aaa", h = 1) => ({ kind: "attempt", agent, sha, at: NOW - h * H });
 
-test("nothing happens without the label, except docs-only changes", () => {
+test("nothing happens without the owner's label, docs included", () => {
   assert.equal(go({ labels: [] }).action, "skip");
   assert.equal(go({ labels: [], checks: red }).action, "skip");
-  assert.equal(go({ labels: [], files: ["docs/a.md"] }).action, "merge");
-  assert.equal(go({ labels: [], files: ["docs/a.md", "scripts/x.sh"] }).action, "skip");
+  assert.equal(go({ labels: [], files: ["docs/a.md"] }).action, "skip");
   assert.equal(go({ labels: [], files: [] }).action, "skip");
 });
-test("agent instructions are not treated as docs", () => {
-  for (const f of ["AGENTS.md", "docs/AGENTS.md", ".agents/skills/x/SKILL.md", "SECURITY.md"]) assert.notEqual(go({ labels: [], files: [f] }).action, "merge", f);
+test("lists that were cut short go to the owner, never to a merge", () => {
+  assert.equal(go({ truncated: true }).action, "ask");
+});
+test("a running security check holds the merge even when required checks are green", () => {
+  assert.equal(go({ checks: { ...green, CodeQL: "pending" } }).action, "wait");
+});
+test("open review threads never use the Claude run, which cannot read them", () => {
+  assert.equal(go({ unresolved: 2 }, ["claude"]).action, "ask");
+  assert.equal(go({ unresolved: 2 }).agent, "copilot");
 });
 test("forks, drafts and stop labels are never touched", () => {
   for (const o of [{ draft: true }, { fork: true }, { labels: ["automerge", "needs-dt"] }, { labels: ["automerge", "blocked"] }, { labels: ["automerge", "blocked:auth"] }, { labels: ["automerge", "no-auto-fix"] }]) assert.equal(go(o).action, "skip");
@@ -92,4 +98,11 @@ test("only the token owner's markers count; the newest run of a check wins", () 
   assert.deepEqual(p.checks, { validate: "pass", gitleaks: "fail", state: "pass", hygiene: "pending" });
   assert.equal(p.runs.validate, "22");
   assert.equal(p.unresolved, 1);
+  assert.equal(p.truncated, false);
+  const ctx = n.commits.nodes[0].commit.statusCheckRollup.contexts;
+  ctx.nodes.push({ __typename: "CheckRun", name: "validate", status: "QUEUED", conclusion: null, startedAt: null });
+  ctx.pageInfo = { hasNextPage: true };
+  const q = normalise(n, ["me"], cfg.required);
+  assert.equal(q.checks.validate, "pending");
+  assert.equal(q.truncated, true);
 });

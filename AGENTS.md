@@ -24,9 +24,9 @@ Use `node .agentloop/loop.mjs <command>`. Every command prints one JSON line; on
 - Start: `git switch -c type/short-name`, then `loop.mjs status`.
 - Commit often. The commit hook checks staged files only.
 - Before pushing: `loop.mjs pull` merges the base branch. Never rebase or force-push a pushed branch.
-- `git push` runs the full suite once per source tree. Do not run the suite by hand as well.
+- `git push` runs the full suite once per commit. Do not run the suite by hand as well.
 - `loop.mjs pr` opens the PR. If it reports `open-pr-limit`, finish an open PR first.
-- Delegate with `loop.mjs handoff simple "<goal>" <files> --run`. The suite decides whether it is done.
+- People and outside coordinators can delegate with `loop.mjs handoff simple "<goal>" <files> --run`. The suite decides whether it is done. Inside an agent session, do the work directly.
 - Automatic merge: only the owner adds the `automerge` label. Changes to workflows, hooks or gates are always merged by the owner.
 
 ## Agent collection KPIs

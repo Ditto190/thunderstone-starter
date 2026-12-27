@@ -92,6 +92,47 @@ test("a half-staged file is checked as staged, not as it looks on disk", () => {
   assert.notEqual(c.code, 0); assert.match(c.all, /node-syntax/);
 });
 
+test("same files, new commit: the suite runs again, because history is checked too", () => {
+  const r = repo();
+  r.loop(["check"]);
+  r.g("commit", "-q", "--allow-empty", "-m", "chore: empty");
+  r.loop(["check"]);
+  assert.equal(r.runs(), 2);
+});
+test("a pass that skipped a tool is dropped once the tool is installed", { skip: process.platform === "win32" }, () => {
+  const r = repo();
+  const f = join(r.w, ".agentloop", "loop.json"), cfg = JSON.parse(readFileSync(f, "utf8"));
+  cfg.full.push({ id: "scan", cmd: ["loop-scan"], optional: true });
+  writeFileSync(f, JSON.stringify(cfg)); r.g("commit", "-q", "--no-verify", "-am", "chore: scan");
+  r.loop(["check"]);
+  assert.match(r.loop(["check"]).all, /"cached":true,"sec":0,"skipped":\["scan"\]/);
+  const bin = join(r.top, "bin"); mkdirSync(bin);
+  writeFileSync(join(bin, "loop-scan"), "#!/bin/sh\nexit 0\n"); chmodSync(join(bin, "loop-scan"), 0o755);
+  assert.match(r.loop(["check"], { env: { PATH: `${bin}${delimiter}${process.env.PATH}` } }).all, /"cached":false/);
+});
+test("a tag cannot publish commits that were never pushed or tested", () => {
+  const r = repo();
+  r.g("tag", "ok", "origin/main");
+  assert.equal(r.g("push", "origin", "ok").code, 0);
+  assert.equal(r.runs(), 0);
+  r.g("tag", "v1"); assert.equal(r.g("push", "origin", "v1").code, 0);
+  assert.equal(r.runs(), 1);
+  r.g("switch", "-qc", "feat/y"); r.g("commit", "-q", "--allow-empty", "-m", "chore: y"); r.g("tag", "v2"); r.g("switch", "-q", "feat/x");
+  const p = r.g("push", "origin", "v2");
+  assert.notEqual(p.code, 0); assert.match(p.all, /"check":"tag"/);
+});
+test("repo content rules block a line unless it is on the allow list", () => {
+  const r = repo();
+  const f = join(r.w, ".agentloop", "loop.json"), cfg = JSON.parse(readFileSync(f, "utf8"));
+  cfg.content = [{ id: "email", match: "[\\w.]+@[\\w.]+", allow: "@example\\.com$" }];
+  writeFileSync(f, JSON.stringify(cfg));
+  r.put("a.txt", "hi me@example.com\n"); r.g("add", "a.txt");
+  assert.equal(r.g("commit", "-m", "feat: ok").code, 0);
+  r.put("a.txt", "hi me@example.com and a@" + "b.org\n"); r.g("add", "a.txt");
+  const c = r.g("commit", "-m", "feat: no");
+  assert.notEqual(c.code, 0); assert.match(c.all, /a\.txt:1 \[email\]/);
+});
+
 test("a failing suite blocks the push and reports compact JSON", () => {
   const r = repo();
   r.put("BROKEN", ""); r.g("add", "-A"); r.g("commit", "-qm", "feat: broken");
@@ -165,8 +206,8 @@ test("pull merges a clean base without rewriting history", () => {
 test("guard blocks bypasses and leaves ordinary commands alone", () => {
   const r = repo();
   const claude = (c) => r.loop(["guard"], { input: JSON.stringify({ tool_input: { command: c } }) }).code;
-  for (const c of ["git commit --no-verify -m x", "git commit -nm x", "git push -f origin feat/x", "git push --force-with-lease", "git push origin main", "git push origin HEAD:main", "git push origin +feat/x", "HUSKY=0 git commit -m x", "git -c core.hooksPath=/dev/null commit -m x", "cd a && git push origin main"]) assert.equal(claude(c), 2, c);
-  for (const c of ["git commit -m 'fix: drop --no-verify and push main'", "git push -u origin feat/main-menu", "git push", "git log -n 5", "git commit -am 'x'", "git fetch origin main", "npm run main"]) assert.equal(claude(c), 0, c);
+  for (const c of ["git commit --no-verify -m x", "git commit -nm x", "git push -f origin feat/x", "git push --force-with-lease", "git push origin main", "git push origin HEAD:main", "git push origin +feat/x", "HUSKY=0 git commit -m x", 'HUSKY="0" git commit -m x', 'git commit "--no-verify" -m x', 'git push "--force" origin feat/x', "git push -uf origin feat/x", "git push -fu origin feat/x", "git commit -anm x", "git push --mirror", 'bash -c "git push -f"', "echo hi && (git push origin main)", "git \\\n push origin main", "git push origin 'HEAD:refs/heads/main'", "git -c core.hooksPath=/dev/null commit -m x", "cd a && git push origin main"]) assert.equal(claude(c), 2, c);
+  for (const c of ["git commit -m 'fix: drop --no-verify and push main'", "git push -u origin feat/main-menu", "git push", "git log -n 5", "git commit -am 'x'", "git commit -m n -m '--no-verify'", 'git commit -m "say \\"git push -f\\""', "git commit -F notes.txt", "git push -o ci.skip origin feat/x", "echo 'git push -f'", "git commit -m --no-verify", "git fetch origin main", "npm run main"]) assert.equal(claude(c), 0, c);
   assert.match(r.loop(["guard", "cursor"], { input: JSON.stringify({ command: "git push -f" }) }).all, /"permission":"deny"/);
   assert.match(r.loop(["guard", "cursor"], { input: "not json" }).all, /"permission":"allow"/);
 });
@@ -176,7 +217,7 @@ test("stop hook: failing work goes back to Claude once; passing work is cached",
   const stop = (o = {}) => r.loop(["stop"], { input: JSON.stringify(o) });
   assert.equal(stop().code, 0); assert.equal(stop().code, 0);
   assert.equal(r.runs(), 1);
-  r.put("BROKEN", ""); r.g("add", "-A"); r.g("commit", "-qm", "feat: broken");
+  r.put("BROKEN", "");
   const s = stop();
   assert.equal(s.code, 2); assert.match(s.all, /boom/);
   assert.equal(stop({ stop_hook_active: true }).code, 0);
@@ -194,13 +235,15 @@ test("edited hook: a syntax error is reported at once, other files are ignored",
 test("handoff: preview by default, verified by the suite, not repeated", () => {
   const r = repo();
   const seen = join(r.top, "seen");
-  writeFileSync(join(r.top, "agent.mjs"), `import fs from "node:fs";fs.appendFileSync(${JSON.stringify(seen)},process.argv[2]+"\\n==\\n");console.log('{"status":"done"}')`);
+  writeFileSync(join(r.top, "agent.mjs"), `import fs from "node:fs";fs.appendFileSync(${JSON.stringify(seen)},process.argv[2]+"\\n==\\n");console.log(JSON.stringify({result:'{"status":"done"}'}))`);
   assert.match(r.loop(["handoff", "simple", "fix a", "a.txt"]).all, /repeat with --run/);
   assert.throws(() => readFileSync(seen));
   assert.match(r.loop(["handoff", "simple", "fix a", "a.txt", "--run"]).all, /"ok":true/);
   assert.match(readFileSync(seen, "utf8"), /"goal":"fix a"/);
   assert.match(r.loop(["handoff", "simple", "fix a", "a.txt", "--run"]).all, /already completed/);
   assert.equal(readFileSync(seen, "utf8").split("==").length, 2);
+  r.put("a.txt", "changed again\n");
+  assert.match(r.loop(["handoff", "simple", "fix a", "a.txt"]).all, /repeat with --run/);
   assert.match(r.loop(["handoff", "simple", "x", "nope.txt"]).all, /"missing":\["nope.txt"\]/);
 });
 test("handoff: agent says done but the suite fails, so it is not done", () => {
@@ -208,6 +251,23 @@ test("handoff: agent says done but the suite fails, so it is not done", () => {
   writeFileSync(join(r.top, "agent.mjs"), `import fs from "node:fs";fs.writeFileSync("BROKEN","");console.log('{"status":"done"}')`);
   assert.notEqual(r.loop(["handoff", "simple", "break it", "--run"]).code, 0);
   assert.ok(!/already completed/.test(r.loop(["handoff", "simple", "break it"]).all));
+});
+
+test("handoff: blocked, silent, nested or duplicate runs are not successes", () => {
+  const r = repo();
+  const agent = (code) => writeFileSync(join(r.top, "agent.mjs"), code);
+  const go = (env) => r.loop(["handoff", "simple", "job", "a.txt", "--run"], { env });
+  agent(`console.log('{"status":"blocked"}')`);
+  assert.match(go().all, /reported it is blocked/); assert.notEqual(go().code, 0);
+  agent(`console.log("hello")`);
+  assert.match(go().all, /did not report a result/);
+  assert.match(go({ CURSOR_AGENT: "1" }).all, /already inside a Cursor agent/);
+  const id = JSON.parse(r.loop(["handoff", "simple", "job", "a.txt"]).all).id;
+  const lock = join(r.w, ".git", "agentloop", "handoff", `${id}.lock`);
+  writeFileSync(lock, String(process.pid));
+  assert.match(go().all, /already running/);
+  writeFileSync(lock, "999999999"); agent(`console.log('{"status":"done"}')`);
+  assert.equal(go().code, 0);
 });
 
 test("pr refuses above the open limit and reuses an existing PR", { skip: process.platform === "win32" }, () => {
