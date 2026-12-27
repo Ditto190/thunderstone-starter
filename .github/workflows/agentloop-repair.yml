@@ -158,6 +158,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -183,6 +184,16 @@ jobs:
           git diff origin/main "$new" > "$RUNNER_TEMP/diff"
           if grep -qE '^\+(<{7}|>{7}) ' "$RUNNER_TEMP/diff"; then echo "::error::conflict markers left"; exit 1; fi
           echo "new=$new" >> "$GITHUB_OUTPUT"
+      - name: Is the PR still open, labelled and not stopped?
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&head=${GITHUB_REPOSITORY%/*}:$REF" > "$RUNNER_TEMP/pr.json"
+          jq -e --arg sha "$SHA" --slurpfile c .agentloop/loop.json '
+            $c[0].merge as $m | length == 1 and .[0].head.sha == $sha and (.[0].draft | not)
+            and ([.[0].labels[].name] as $l | ($l | index($m.label)) != null
+              and (any($l[]; . as $x | any($m.stopLabels[]; . as $s | $x == $s or ($x | startswith($s + ":")))) | not))
+          ' "$RUNNER_TEMP/pr.json" > /dev/null || { echo "::error::the owner withdrew this PR; not pushing"; exit 1; }
       - name: Push
         env:
           PUSH_TOKEN: ${{ secrets.AGENT_TOKEN }}

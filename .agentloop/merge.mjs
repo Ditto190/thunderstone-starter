@@ -19,6 +19,7 @@ export function decide(pr, cfg, now, agents) {
   const stop = pr.labels.find((l) => cfg.stopLabels.some((s) => l === s || l.startsWith(`${s}:`)));
   if (stop) return no(`label ${stop}`);
   if (!has(cfg.label)) return no(`no ${cfg.label} label`);
+  if (!pr.ownerLabelled) return no(`${cfg.label} was not added by the owner`);
   const locked = pr.files.find((f) => cfg.protected.some((r) => new RegExp(r).test(f)));
   if (locked || pr.filesTruncated) return { action: "ask", why: `touches ${locked ?? "more than 100 files"}: owner merges this one` };
 
@@ -31,6 +32,7 @@ export function decide(pr, cfg, now, agents) {
   const waited = last ? now - last.at : Infinity;
   const conflict = pr.mergeable === "CONFLICTING";
 
+  if (!conflict && req.includes("skipped")) return { action: "ask", why: "a required check was skipped, so nothing proves it ran" };
   if (pr.mergeable === "UNKNOWN") return { action: "wait", why: "GitHub is still working out mergeability" };
   if (!conflict && req.includes("pending")) return { action: "wait", why: "checks running" };
   if (!conflict && !failing.length && req.includes("missing")) {
@@ -82,10 +84,11 @@ function gh(args, input) {
 const QUERY = `query($o:String!,$r:String!){repository(owner:$o,name:$r){pullRequests(states:OPEN,first:50,orderBy:{field:CREATED_AT,direction:ASC}){nodes{
  number isDraft isCrossRepository mergeable mergeStateStatus headRefOid headRefName changedFiles autoMergeRequest{enabledAt}
  labels(first:50){nodes{name}} files(first:100){nodes{path}} reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}}
+ timelineItems(itemTypes:LABELED_EVENT,last:100){nodes{... on LabeledEvent{actor{login} label{name}}}}
  comments(last:100){nodes{author{login} body createdAt}}
  commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename ... on CheckRun{name status conclusion startedAt detailsUrl} ... on StatusContext{context state createdAt}}}}}}}}}}}`;
 
-export function normalise(n, trusted, required) {
+export function normalise(n, trusted, { required, label }) {
   const checks = {}, runs = {}, seen = {};
   for (const c of n.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? []) {
     const name = c.name ?? c.context, at = Date.parse(c.startedAt ?? c.createdAt) || Infinity; // queued runs have no start time yet: newest
@@ -94,13 +97,15 @@ export function normalise(n, trusted, required) {
     const done = c.__typename === "CheckRun" ? (c.status === "COMPLETED" ? c.conclusion : "PENDING") : c.state;
     // A cancelled run never finishes by itself: re-run it if it is required, ignore it otherwise.
     const cancelled = done === "CANCELLED" ? (required.includes(name) ? "fail" : "pass") : null;
-    checks[name] = cancelled ?? (["SUCCESS", "NEUTRAL", "SKIPPED"].includes(done) ? "pass" : ["PENDING", "EXPECTED", null].includes(done) ? "pending" : "fail");
+    const unproven = required.includes(name) && ["NEUTRAL", "SKIPPED"].includes(done) ? "skipped" : null;
+    checks[name] = cancelled ?? unproven ?? (["SUCCESS", "NEUTRAL", "SKIPPED"].includes(done) ? "pass" : ["PENDING", "EXPECTED", null].includes(done) ? "pending" : "fail");
     runs[name] = /actions\/runs\/(\d+)/.exec(c.detailsUrl ?? "")?.[1];
   }
   return {
     number: n.number, draft: n.isDraft, fork: n.isCrossRepository, mergeable: n.mergeable, state: n.mergeStateStatus,
     sha: n.headRefOid, ref: n.headRefName, labels: n.labels.nodes.map((l) => l.name), files: n.files.nodes.map((f) => f.path),
     filesTruncated: n.changedFiles > n.files.nodes.length, unresolved: n.reviewThreads.nodes.filter((t) => !t.isResolved).length,
+    ownerLabelled: trusted.includes((n.timelineItems?.nodes ?? []).filter((e) => e.label?.name === label).at(-1)?.actor?.login),
     truncated: !!(n.reviewThreads.pageInfo?.hasNextPage || n.commits.nodes[0]?.commit.statusCheckRollup?.contexts.pageInfo?.hasNextPage),
     checks, runs, autoMerge: !!n.autoMergeRequest,
     notes: n.comments.nodes.filter((c) => trusted.includes(c.author?.login)).flatMap((c) => {
@@ -126,7 +131,7 @@ function main() {
   const me = JSON.parse(gh(["api", "user"])).login;
   const agents = cfg.ladder.filter((a) => a !== "claude" || process.env.HAS_CLAUDE === "true");
   const data = JSON.parse(gh(["api", "graphql", "-f", `query=${QUERY}`, "-f", `o=${o}`, "-f", `r=${r}`]));
-  const prs = data.data.repository.pullRequests.nodes.map((n) => normalise(n, [me], cfg.required));
+  const prs = data.data.repository.pullRequests.nodes.map((n) => normalise(n, [me], cfg));
   const { all, acts } = plan(prs, cfg, Date.now(), agents);
   const R = ["--repo", repo];
   const comment = (n, body) => gh(["pr", "comment", String(n), ...R, "--body-file", "-"], body);
@@ -142,13 +147,14 @@ function main() {
       if (a.action === "ask") gh(["pr", "edit", n, ...R, "--add-label", "needs-dt"]), comment(n, `Automation stopped here: ${a.why}.`);
       if (a.action === "rerun") {
         const ids = new Set(Object.entries(a.pr.checks).filter(([, s]) => s === "fail").map(([k]) => a.pr.runs[k]).filter(Boolean));
-        comment(n, `Re-running the failed checks once before asking an agent.${mark("rerun", "none", a.pr.sha)}`);
+        // Marked only after GitHub accepts it, so a failed request can be tried again.
         for (const id of ids) gh(["run", "rerun", id, ...R, "--failed"]);
+        comment(n, `Re-running the failed checks once before asking an agent.${mark("rerun", "none", a.pr.sha)}`);
       }
       if (a.action === "fix") {
+        if (a.agent === "claude") gh(["workflow", "run", "agentloop-repair.yml", ...R, "-f", `ref=${a.pr.ref}`, "-f", `sha=${a.pr.sha}`]);
         const text = a.agent === "claude" ? `Trying a small Claude run for this: ${a.problem}.` : askComment(a.agent, a, loop.base);
         comment(n, text + mark("attempt", a.agent, a.pr.sha));
-        if (a.agent === "claude") gh(["workflow", "run", "agentloop-repair.yml", ...R, "-f", `ref=${a.pr.ref}`, "-f", `sha=${a.pr.sha}`]);
       }
     } catch (e) { log.at(-1).error = e.message; process.exitCode = 1; }
   }

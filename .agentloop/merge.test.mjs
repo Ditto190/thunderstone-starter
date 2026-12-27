@@ -8,7 +8,7 @@ const cfg = { ...JSON.parse(readFileSync(new URL("./loop.json", import.meta.url)
 const NOW = Date.parse("2026-12-27T08:00:00Z"), H = 3600e3, ALL = ["copilot", "cursor", "claude"];
 const green = { validate: "pass", hygiene: "pass", gitleaks: "pass" };
 const red = { ...green, validate: "fail" };
-const mk = (o = {}) => ({ number: 1, draft: false, fork: false, mergeable: "MERGEABLE", state: "CLEAN", sha: "aaa", labels: ["automerge"], files: ["scripts/x.sh"], filesTruncated: false, unresolved: 0, checks: green, notes: [], ...o });
+const mk = (o = {}) => ({ number: 1, draft: false, fork: false, mergeable: "MERGEABLE", state: "CLEAN", sha: "aaa", labels: ["automerge"], ownerLabelled: true, files: ["scripts/x.sh"], filesTruncated: false, unresolved: 0, checks: green, notes: [], ...o });
 const go = (o, agents = ALL) => decide(mk(o), cfg, NOW, agents);
 const rerun = { kind: "rerun", agent: "none", sha: "aaa", at: NOW - H };
 const tried = (agent, sha = "aaa", h = 1) => ({ kind: "attempt", agent, sha, at: NOW - h * H });
@@ -18,6 +18,12 @@ test("nothing happens without the owner's label, docs included", () => {
   assert.equal(go({ labels: [], checks: red }).action, "skip");
   assert.equal(go({ labels: [], files: ["docs/a.md"] }).action, "skip");
   assert.equal(go({ labels: [], files: [] }).action, "skip");
+});
+test("a label added by anyone but the owner is not an approval", () => {
+  assert.equal(go({ ownerLabelled: false }).action, "skip");
+});
+test("a skipped required check is not a pass", () => {
+  assert.equal(go({ checks: { ...green, validate: "skipped" } }).action, "ask");
 });
 test("lists that were cut short go to the owner, never to a merge", () => {
   assert.equal(go({ truncated: true }).action, "ask");
@@ -93,7 +99,8 @@ test("only the token owner's markers count; the newest run of a check wins", () 
       { __typename: "CheckRun", name: "hygiene", status: "IN_PROGRESS", conclusion: null, startedAt: "2026-12-27T01:00:00Z" },
     ] } } } }] },
   };
-  const p = normalise(n, ["me"], cfg.required);
+  const p = normalise(n, ["me"], cfg);
+  assert.equal(p.ownerLabelled, false);
   assert.equal(p.notes.length, 1);
   assert.deepEqual(p.checks, { validate: "pass", gitleaks: "fail", state: "pass", hygiene: "pending" });
   assert.equal(p.runs.validate, "22");
@@ -102,7 +109,14 @@ test("only the token owner's markers count; the newest run of a check wins", () 
   const ctx = n.commits.nodes[0].commit.statusCheckRollup.contexts;
   ctx.nodes.push({ __typename: "CheckRun", name: "validate", status: "QUEUED", conclusion: null, startedAt: null });
   ctx.pageInfo = { hasNextPage: true };
-  const q = normalise(n, ["me"], cfg.required);
+  ctx.nodes.push({ __typename: "CheckRun", name: "hygiene", status: "COMPLETED", conclusion: "SKIPPED", startedAt: "2026-12-27T05:00:00Z" });
+  const ev = (who) => ({ actor: { login: who }, label: { name: "automerge" } });
+  n.timelineItems = { nodes: [ev("me"), ev("bot")] };
+  assert.equal(normalise(n, ["me"], cfg).ownerLabelled, false);
+  n.timelineItems.nodes.push(ev("me"));
+  const q = normalise(n, ["me"], cfg);
+  assert.equal(q.ownerLabelled, true);
+  assert.equal(q.checks.hygiene, "skipped");
   assert.equal(q.checks.validate, "pending");
   assert.equal(q.truncated, true);
 });
