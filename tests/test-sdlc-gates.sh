@@ -37,7 +37,15 @@ if [[ $rc -ne 0 ]] && ! grep -qF "$fake" "$TMP/a.out"; then ok "a staged dummy s
 r2=$(new_repo a2)
 ( cd "$r2" && env -u BASH_ENV bash "$GL" --staged ) >"$TMP/a2.out" 2>&1
 rc=$?
-[[ $rc -eq 0 ]] && ok "a clean staged passes" || bad "a clean rc=$rc $(cat "$TMP/a2.out")"
+if command -v gitleaks >/dev/null 2>&1; then
+  [[ $rc -eq 0 ]] && ok "a clean staged passes" || bad "a clean rc=$rc $(cat "$TMP/a2.out")"
+elif [[ -n "${CI:-}" || -n "${GITHUB_ACTIONS:-}" ]]; then
+  # CI validate runner has no gitleaks (security.yml owns the required gitleaks job).
+  # The gate must still fail closed here.
+  if [[ $rc -ne 0 ]] && grep -qi 'install' "$TMP/a2.out"; then ok "a clean staged fails closed without gitleaks in CI"; else bad "a clean without gitleaks rc=$rc"; fi
+else
+  bad "a clean rc=$rc $(cat "$TMP/a2.out")"
+fi
 
 # (b) missing gitleaks fails closed with a 1-line install hint
 mkdir -p "$TMP/nogitleaks"

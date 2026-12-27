@@ -121,6 +121,11 @@ if [[ -n "$failed" ]]; then
   echo "status: fail"
   echo "failed: $failed"
   echo "receipt: $receipt"
+  # CI logs cannot read the runner receipt, so expose its tail there only.
+  if [[ -n "${CI:-}" || -n "${GITHUB_ACTIONS:-}" ]]; then
+    echo "--- receipt tail (last 40 lines): $receipt ---" >&2
+    tail -n 40 "$receipt" >&2 || true
+  fi
   [[ $failed_rc -ne 0 ]] || failed_rc=1
   exit "$failed_rc"
 fi
