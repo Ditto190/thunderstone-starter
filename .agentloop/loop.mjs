@@ -3,7 +3,8 @@
 // No dependencies, no LLM calls. Output is one JSON line, so agents read little.
 // Commands: status pull pre-commit commit-msg pre-push check ci pr handoff guard stop edited stats install
 import { spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -98,9 +99,17 @@ function preCommit(cfg) {
   }
   if (hits.length) fail({ stage: "pre-commit", check: "content", hits: hits.slice(0, 20), next: "remove it; if a real key was ever pushed or pasted, rotate it" });
 
+  // A file staged in part is checked as staged, from a temporary copy, not as it looks on disk.
+  const partial = new Set(git(["diff", "--name-only", "-z"]).out.split("\0").filter((f) => f && files.includes(f)));
+  const tmp = partial.size ? mkdtempSync(join(tmpdir(), "agentloop-")) : "";
+  if (tmp) {
+    git(["checkout-index", `--prefix=${tmp.split("\\").join("/")}/`, "--", ...partial]);
+    process.on("exit", () => rmSync(tmp, { recursive: true, force: true }));
+  }
+
   const skipped = [];
   for (const c of cfg.fast) {
-    const m = files.filter((f) => new RegExp(c.match).test(f) && existsSync(join(ROOT, f)));
+    const m = files.filter((f) => new RegExp(c.match).test(f)).map((f) => (partial.has(f) ? join(tmp, f) : f));
     if (!m.length) continue;
     const cmds = c.cmd.includes("{file}") ? m.map((f) => c.cmd.map((a) => (a === "{file}" ? f : a)))
       : [c.cmd.flatMap((a) => (a === "{files}" ? m : [a]))];
@@ -154,6 +163,7 @@ function prePush(cfg) {
   const heads = refs.filter(([, , remote]) => remote?.startsWith("refs/heads/"));
   if (heads.some(([, , remote]) => remote === `refs/heads/${cfg.base}`)) fail({ stage: "pre-push", check: "branch", why: `no direct pushes to ${cfg.base}`, next: "push a branch, then: node .agentloop/loop.mjs pr" });
   if (!heads.length) pass({ stage: "pre-push", note: "no branch commits to check" });
+  if (dirty()) fail({ stage: "pre-push", check: "clean-tree", why: "uncommitted files would be tested but not pushed", next: "commit them, or git stash -u" });
   const head = git(["rev-parse", "HEAD"]).out;
   if (heads.some(([, sha]) => sha !== head)) fail({ stage: "pre-push", check: "head", why: "pushing a branch that is not checked out, so it cannot be tested", next: "git switch <branch> first" });
   const online = fetchBase();
@@ -311,7 +321,8 @@ function install(args) {
     writeFileSync(join(ROOT, dir, h), `#!/bin/sh\nexec node .agentloop/loop.mjs ${a}\n`);
     chmodSync(join(ROOT, dir, h), 0o755);
   }
-  if (!husky) git(["config", "core.hooksPath", dir]);
+  // Husky sets its own path (.husky/_) on npm install; until then, point git at the folder directly.
+  if (!husky || !git(["config", "core.hooksPath"]).out) git(["config", "core.hooksPath", dir]);
   pass({ stage: "install", dir, hooks: Object.keys(want), replaced: blocked });
 }
 

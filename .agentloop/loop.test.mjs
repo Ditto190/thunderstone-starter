@@ -66,7 +66,8 @@ test("an optional tool that is missing is reported, a required one fails", () =>
   writeFileSync(f, JSON.stringify(cfg));
   assert.match(r.loop(["check"]).all, /"skipped":\["scan"\]/);
   delete cfg.full[0].optional; writeFileSync(f, JSON.stringify(cfg));
-  assert.match(r.loop(["check"]).all, /not installed/);
+  const required = r.loop(["check"]);
+  assert.notEqual(required.code, 0); assert.match(required.all, /not installed/);
 });
 
 test("uncommitted files are never cached as a pass", () => {
@@ -75,6 +76,20 @@ test("uncommitted files are never cached as a pass", () => {
   assert.match(r.loop(["check"]).all, /not cached/);
   r.loop(["check"]);
   assert.equal(r.runs(), 2);
+});
+
+test("a push with uncommitted files is refused: they would be tested but not sent", () => {
+  const r = repo();
+  r.put("a.txt", "fix not committed\n");
+  const p = r.g("push", "origin", "feat/x");
+  assert.notEqual(p.code, 0); assert.match(p.all, /clean-tree/);
+  assert.equal(r.runs(), 0);
+});
+test("a half-staged file is checked as staged, not as it looks on disk", () => {
+  const r = repo();
+  r.put("x.mjs", "const = ;\n"); r.g("add", "x.mjs"); r.put("x.mjs", "export const x = 1;\n");
+  const c = r.g("commit", "-m", "feat: x");
+  assert.notEqual(c.code, 0); assert.match(c.all, /node-syntax/);
 });
 
 test("a failing suite blocks the push and reports compact JSON", () => {
@@ -106,12 +121,19 @@ test(".env, merge markers, main commits and loose messages are blocked", () => {
   r.put("a.txt", "fine\n"); r.g("add", "a.txt");
   assert.match(r.g("commit", "-m", "stuff").all, /commit-msg/);
   r.g("stash", "-q"); r.g("switch", "-q", "main"); r.put("a.txt", "z\n"); r.g("add", "a.txt");
-  assert.match(sh(r.w, "git", ["-c", "core.hooksPath=.githooks", "commit", "-m", "feat: z"]).all + r.loop(["pre-commit"]).all, /no commits on main/);
+  const head = r.g("rev-parse", "HEAD").all;
+  assert.ok(r.g("rev-parse", "--abbrev-ref", "HEAD").all.startsWith("main"));
+  const c = r.loop(["pre-commit"]);
+  assert.notEqual(c.code, 0); assert.match(c.all, /no commits on main/);
+  assert.equal(r.g("rev-parse", "HEAD").all, head);
 });
 
 test("direct push to main is blocked", () => {
   const r = repo();
-  assert.match(r.g("push", "origin", "feat/x:main").all, /no direct pushes to main/);
+  const main = () => r.g("ls-remote", "origin", "main").all;
+  const before = main(), p = r.g("push", "origin", "feat/x:main");
+  assert.notEqual(p.code, 0); assert.match(p.all, /no direct pushes to main/);
+  assert.equal(main(), before);
 });
 
 function moveMain(r, text) {

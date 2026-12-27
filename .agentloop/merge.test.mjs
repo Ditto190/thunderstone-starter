@@ -24,7 +24,7 @@ test("agent instructions are not treated as docs", () => {
   for (const f of ["AGENTS.md", "docs/AGENTS.md", ".agents/skills/x/SKILL.md", "SECURITY.md"]) assert.notEqual(go({ labels: [], files: [f] }).action, "merge", f);
 });
 test("forks, drafts and stop labels are never touched", () => {
-  for (const o of [{ draft: true }, { fork: true }, { labels: ["automerge", "needs-dt"] }, { labels: ["automerge", "blocked"] }, { labels: ["automerge", "no-auto-fix"] }]) assert.equal(go(o).action, "skip");
+  for (const o of [{ draft: true }, { fork: true }, { labels: ["automerge", "needs-dt"] }, { labels: ["automerge", "blocked"] }, { labels: ["automerge", "blocked:auth"] }, { labels: ["automerge", "no-auto-fix"] }]) assert.equal(go(o).action, "skip");
 });
 test("workflow, hook and gate changes always go to the owner", () => {
   for (const f of [".github/workflows/ci.yml", ".husky/pre-push", ".agentloop/loop.json", ".claude/settings.json", ".cursor/hooks.json", "scripts/check-hygiene.sh", "scripts/validate.sh", "package.json"]) assert.equal(go({ files: ["a.sh", f] }).action, "ask", f);
@@ -37,6 +37,8 @@ test("merges only when every required check reported success", () => {
   assert.equal(go({ checks: { ...green, validate: "pending" } }).action, "wait");
   assert.equal(go({ mergeable: "UNKNOWN" }).action, "wait");
   assert.equal(go({ state: "BEHIND" }).action, "update");
+  assert.equal(go({ state: "UNSTABLE" }).action, "wait");
+  assert.equal(go({ state: "BLOCKED" }).action, "ask");
   assert.notEqual(go({ unresolved: 1 }).action, "merge");
   assert.notEqual(go({ checks: { ...green, CodeQL: "fail" } }).action, "merge");
 });
@@ -80,12 +82,14 @@ test("only the token owner's markers count; the newest run of a check wins", () 
     commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [
       { __typename: "CheckRun", name: "validate", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-27T02:00:00Z", detailsUrl: "https://github.com/o/r/actions/runs/22/job/1" },
       { __typename: "CheckRun", name: "validate", status: "COMPLETED", conclusion: "FAILURE", startedAt: "2026-12-27T01:00:00Z", detailsUrl: "https://github.com/o/r/actions/runs/11/job/1" },
+      { __typename: "CheckRun", name: "gitleaks", status: "COMPLETED", conclusion: "CANCELLED", startedAt: "2026-12-27T01:00:00Z" },
+      { __typename: "CheckRun", name: "state", status: "COMPLETED", conclusion: "CANCELLED", startedAt: "2026-12-27T01:00:00Z" },
       { __typename: "CheckRun", name: "hygiene", status: "IN_PROGRESS", conclusion: null, startedAt: "2026-12-27T01:00:00Z" },
     ] } } } }] },
   };
-  const p = normalise(n, ["me"]);
+  const p = normalise(n, ["me"], cfg.required);
   assert.equal(p.notes.length, 1);
-  assert.deepEqual(p.checks, { validate: "pass", hygiene: "pending" });
+  assert.deepEqual(p.checks, { validate: "pass", gitleaks: "fail", state: "pass", hygiene: "pending" });
   assert.equal(p.runs.validate, "22");
   assert.equal(p.unresolved, 1);
 });

@@ -16,7 +16,7 @@ export function decide(pr, cfg, now, agents) {
   const has = (l) => pr.labels.includes(l);
   const no = (why) => ({ action: "skip", why });
   if (pr.draft || pr.fork) return no("draft or fork");
-  const stop = cfg.stopLabels.find(has);
+  const stop = pr.labels.find((l) => cfg.stopLabels.some((s) => l === s || l.startsWith(`${s}:`)));
   if (stop) return no(`label ${stop}`);
   const docsOnly = !pr.filesTruncated && pr.files.length > 0 && pr.files.every((f) => cfg.lowRisk.some((r) => new RegExp(r).test(f)));
   if (!has(cfg.label) && !docsOnly) return no(`no ${cfg.label} label`);
@@ -38,7 +38,9 @@ export function decide(pr, cfg, now, agents) {
   }
   if (!conflict && !failing.length && !pr.unresolved) {
     if (pr.state === "BEHIND") return { action: "update", why: "green but behind the base branch" };
-    return { action: "merge", why: "green, up to date, no open threads" };
+    if (["CLEAN", "HAS_HOOKS"].includes(pr.state)) return { action: "merge", why: "green, up to date, no open threads" };
+    if (pr.state === "UNSTABLE" || Object.values(pr.checks).includes("pending")) return { action: "wait", why: "other checks still running" };
+    return { action: "ask", why: `checks are green but GitHub reports ${pr.state}` };
   }
 
   // Something needs fixing. Free options first.
@@ -79,14 +81,16 @@ const QUERY = `query($o:String!,$r:String!){repository(owner:$o,name:$r){pullReq
  comments(last:100){nodes{author{login} body createdAt}}
  commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion startedAt detailsUrl} ... on StatusContext{context state createdAt}}}}}}}}}}}`;
 
-export function normalise(n, trusted) {
+export function normalise(n, trusted, required) {
   const checks = {}, runs = {}, seen = {};
   for (const c of n.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? []) {
     const name = c.name ?? c.context, at = Date.parse(c.startedAt ?? c.createdAt ?? 0) || 0;
     if (seen[name] > at) continue;
     seen[name] = at;
     const done = c.__typename === "CheckRun" ? (c.status === "COMPLETED" ? c.conclusion : "PENDING") : c.state;
-    checks[name] = ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(done) ? "pass" : ["PENDING", "EXPECTED", "CANCELLED", null].includes(done) ? "pending" : "fail";
+    // A cancelled run never finishes by itself: re-run it if it is required, ignore it otherwise.
+    const cancelled = done === "CANCELLED" ? (required.includes(name) ? "fail" : "pass") : null;
+    checks[name] = cancelled ?? (["SUCCESS", "NEUTRAL", "SKIPPED"].includes(done) ? "pass" : ["PENDING", "EXPECTED", null].includes(done) ? "pending" : "fail");
     runs[name] = /actions\/runs\/(\d+)/.exec(c.detailsUrl ?? "")?.[1];
   }
   return {
@@ -101,6 +105,14 @@ export function normalise(n, trusted) {
   };
 }
 
+// `merge.mjs protected < file-list` prints protected paths and exits 1 if there are any.
+function protectedPaths() {
+  const cfg = JSON.parse(readFileSync(new URL("./loop.json", import.meta.url), "utf8")).merge;
+  const hit = readFileSync(0, "utf8").split("\n").filter((f) => f && cfg.protected.some((r) => new RegExp(r).test(f)));
+  if (hit.length) console.log(hit.join("\n"));
+  process.exitCode = hit.length ? 1 : 0;
+}
+
 function main() {
   const here = dirname(fileURLToPath(import.meta.url));
   const loop = JSON.parse(readFileSync(join(here, "loop.json"), "utf8"));
@@ -109,7 +121,7 @@ function main() {
   const me = JSON.parse(gh(["api", "user"])).login;
   const agents = cfg.ladder.filter((a) => a !== "claude" || process.env.HAS_CLAUDE === "true");
   const data = JSON.parse(gh(["api", "graphql", "-f", `query=${QUERY}`, "-f", `o=${o}`, "-f", `r=${r}`]));
-  const prs = data.data.repository.pullRequests.nodes.map((n) => normalise(n, [me]));
+  const prs = data.data.repository.pullRequests.nodes.map((n) => normalise(n, [me], cfg.required));
   const { all, acts } = plan(prs, cfg, Date.now(), agents);
   const R = ["--repo", repo];
   const comment = (n, body) => gh(["pr", "comment", String(n), ...R, "--body-file", "-"], body);
@@ -138,4 +150,4 @@ function main() {
   console.log(JSON.stringify({ dry, open: prs.length, acted: log }));
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, ["| PR | Decision | Why |", "|---|---|---|", ...all.map((d) => `| #${d.pr.number} | ${d.action}${d.agent ? ` (${d.agent})` : ""} | ${d.why} |`)].join("\n") + "\n");
 }
-if (process.argv[1] === fileURLToPath(import.meta.url)) main();
+if (process.argv[1] === fileURLToPath(import.meta.url)) process.argv[2] === "protected" ? protectedPaths() : main();
