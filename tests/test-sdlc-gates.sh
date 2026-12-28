@@ -33,7 +33,14 @@ printf 'token = "%s"\n' "$fake" >"$r/leak.txt"
 git -C "$r" add -- leak.txt
 ( cd "$r" && env -u BASH_ENV bash "$GL" --staged ) >"$TMP/a.out" 2>&1
 rc=$?
-if [[ $rc -ne 0 ]] && ! grep -qF "$fake" "$TMP/a.out"; then ok "a staged dummy secret fails (redacted)"; else bad "a rc=$rc"; fi
+if ! command -v gitleaks >/dev/null 2>&1; then
+  # Scanner absent: only fail-closed behaviour can be asserted, never detection.
+  if [[ $rc -ne 0 ]] && grep -qi 'install' "$TMP/a.out"; then ok "a staged dummy secret fails closed without gitleaks"; else bad "a without gitleaks rc=$rc"; fi
+elif [[ $rc -ne 0 ]] && ! grep -qF "$fake" "$TMP/a.out" && grep -qiE 'leak|finding' "$TMP/a.out"; then
+  ok "a staged dummy secret fails (redacted)"
+else
+  bad "a rc=$rc $(cat "$TMP/a.out")"
+fi
 r2=$(new_repo a2)
 ( cd "$r2" && env -u BASH_ENV bash "$GL" --staged ) >"$TMP/a2.out" 2>&1
 rc=$?
@@ -56,9 +63,16 @@ done
 rc=$?
 if [[ $rc -ne 0 ]] && grep -qi 'install' "$TMP/b.out"; then ok "b missing gitleaks fails closed"; else bad "b rc=$rc $(cat "$TMP/b.out")"; fi
 grep -q 'command -v gitleaks' "$ROOT/.husky/pre-push" && bad "b pre-push still skips missing gitleaks" || ok "b pre-push has no optional gitleaks skip"
-( cd "$r2" && env -u BASH_ENV PATH="$TMP/nogitleaks" sh "$ROOT/.husky/pre-push" ) >"$TMP/b2.out" 2>&1
+# Complete fixture: npm stub succeeds and the gitleaks gate is present, so the only
+# possible failure is the missing gitleaks binary itself.
+mkdir -p "$TMP/npmstub" "$r2/scripts/gates"
+printf '#!/bin/sh\nexit 0\n' >"$TMP/npmstub/npm"
+chmod 755 "$TMP/npmstub/npm"
+cp "$ROOT/package.json" "$r2/package.json"
+cp "$GL" "$r2/scripts/gates/check-gitleaks.sh"
+( cd "$r2" && env -u BASH_ENV PATH="$TMP/npmstub:$TMP/nogitleaks" sh "$ROOT/.husky/pre-push" ) >"$TMP/b2.out" 2>&1
 rc=$?
-[[ $rc -ne 0 ]] && ok "b pre-push fails closed without gitleaks" || bad "b2 pre-push rc=0 without gitleaks"
+if [[ $rc -ne 0 ]] && grep -qi 'gitleaks: missing' "$TMP/b2.out"; then ok "b pre-push fails closed without gitleaks"; else bad "b2 pre-push rc=$rc $(cat "$TMP/b2.out")"; fi
 
 # (c) staged .env / >250KB blob / conflict marker fail lean-ctx hygiene
 hyg_case() {
@@ -93,10 +107,10 @@ t1=$(date +%s%N)
 [[ $(( (t1 - t0) / 1000000 )) -lt 2000 ]] && ok "c hygiene <2s" || bad "c hygiene slow"
 
 # hooks keep npm test
-grep -qx 'npm test' "$ROOT/.husky/pre-commit" && ok "pre-commit keeps npm test" || bad "pre-commit lost npm test"
+grep -qx 'npm test || exit 1' "$ROOT/.husky/pre-commit" && ok "pre-commit keeps npm test (fail-fast)" || bad "pre-commit lost npm test"
 grep -q 'check-gitleaks.sh --staged' "$ROOT/.husky/pre-commit" && ok "pre-commit runs staged gitleaks" || bad "pre-commit no staged gitleaks"
 grep -q 'check-leanctx-hygiene.sh' "$ROOT/.husky/pre-commit" && ok "pre-commit runs leanctx hygiene" || bad "pre-commit no hygiene"
-grep -qx 'npm test' "$ROOT/.husky/pre-push" && ok "pre-push keeps npm test" || bad "pre-push lost npm test"
+grep -qx 'npm test || exit 1' "$ROOT/.husky/pre-push" && ok "pre-push keeps npm test (fail-fast)" || bad "pre-push lost npm test"
 [[ ! -e "$ROOT/scripts/check-leanctx-hygiene.sh" ]] && ok "single gate dir" || bad "duplicate scripts/check-leanctx-hygiene.sh"
 
 # (d) clean validate.sh: <=5 stdout lines + receipt at git-dir

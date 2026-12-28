@@ -6,7 +6,19 @@
 set -euo pipefail
 
 if ! command -v gitleaks >/dev/null 2>&1; then
-  echo "gitleaks: missing; install gitleaks >= 8.19 (https://github.com/gitleaks/gitleaks#installing). Failing closed." >&2
+  echo "gitleaks: missing; install gitleaks >= 8.20 (https://github.com/gitleaks/gitleaks#installing). Failing closed." >&2
+  exit 1
+fi
+
+# gitleaks < 8.20 accepts --staged but scans history instead, so a staged secret can pass.
+ver=$(gitleaks version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 || true)
+if [[ -z "$ver" ]]; then
+  echo "gitleaks: cannot read version; need gitleaks >= 8.20. Failing closed." >&2
+  exit 1
+fi
+IFS=. read -r vmaj vmin _ <<<"$ver"
+if (( vmaj < 8 || (vmaj == 8 && vmin < 20) )); then
+  echo "gitleaks: version $ver is too old; install gitleaks >= 8.20 (staged scan needs it). Failing closed." >&2
   exit 1
 fi
 

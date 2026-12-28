@@ -51,16 +51,33 @@ handoff_header() {
     '{goal:$goal,owner:"git-scout-v2",success:"scout-gate ok",evidence_path:$ev,approval:$ap,return:"path+<=5"}'
 }
 
-split_files() {
+# Validate the whole --files list before any Git state changes. Each entry must be one
+# literal file (existing regular non-symlink file, or a tracked deletion), never a
+# directory, wildcard or pathspec.
+named=()
+validate_files() {
   local f
+  named=()
   IFS=',' read -r -a _files <<<"$files"
   for f in "${_files[@]}"; do
-    [[ -n "$f" ]] || continue
+    [[ -n "$f" ]] || die "empty entry in --files"
     case "$f" in
-      -A|--all|.|:/|'*'|-*|../*|/*) die "refusing non-explicit file '$f' (name each file; no git add -A)" ;;
+      -A|--all|.|:/|-*|../*|/*) die "refusing non-explicit file '$f' (name each file; no git add -A)" ;;
     esac
-    printf '%s\n' "$f"
+    if [[ "$f" == *['*?[:]*']* ]]; then die "refusing wildcard or pathspec '$f' (name each file literally)"; fi
+    if [[ -L "$f" ]]; then die "refusing symlink '$f'"; fi
+    if [[ -d "$f" ]]; then die "refusing directory '$f' (name each file)"; fi
+    if [[ ! -f "$f" ]] && ! git --literal-pathspecs ls-files --error-unmatch -- "$f" >/dev/null 2>&1; then
+      die "not a file: '$f'"
+    fi
+    named+=("$f")
   done
+  [[ ${#named[@]} -gt 0 ]] || die "no files named"
+}
+
+# Stage only the named files, literally.
+stage_named() {
+  git --literal-pathspecs add -- "${named[@]}"
 }
 
 run_validate() {
@@ -97,18 +114,18 @@ cmd_check() {
 
 cmd_stage() {
   if [[ -n "$files" ]]; then
-    mapfile -t named < <(split_files)
-    [[ ${#named[@]} -gt 0 ]] || die "no files named"
-    git add -- "${named[@]}"
+    validate_files
+    stage_named
   fi
   local rc=0 status=pass
   run_validate || rc=$?
   [[ $rc -eq 0 ]] || status=fail
-  mapfile -t staged < <(git diff --cached --name-only)
+  staged=()
+  while IFS= read -r -d '' sf; do staged+=("$sf"); done < <(git diff --cached --name-only -z)
   local receipt="$git_dir/agent-sdlc-stage.json"
   local prbody="$git_dir/agent-sdlc-pr-body.md"
   local files_json
-  files_json=$(printf '%s\n' "${staged[@]}" | jq -R . | jq -sc 'map(select(length > 0))')
+  files_json=$( (( ${#staged[@]} )) && printf '%s\0' "${staged[@]}" | jq -Rs 'split("\u0000") | map(select(length > 0))' || echo '[]')
   jq -cn --arg status "$status" --arg sha "$(git rev-parse HEAD)" --arg branch "$current_branch" \
     --argjson files "$files_json" --arg receipt "$git_dir/thunderstone-gate-last.log" --arg prbody "$prbody" \
     '{status:$status,mode:"stage",sha:$sha,branch:$branch,files:$files,validate_receipt:$receipt,pr_body:$prbody,committed:false,pushed:false}' >"$receipt"
@@ -158,31 +175,53 @@ cmd_ship() {
   bash "$here/handoff.sh" --check "$hdr" >/dev/null 2>&1 || die "approval failed handoff.sh --check"
   [[ -n "$files" ]] || die "ship needs --files <f1,f2> (explicit list)"
   [[ -n "$message" ]] || die "ship needs --message <msg>"
-  mapfile -t named < <(split_files)
-  [[ ${#named[@]} -gt 0 ]] || die "no files named"
+  validate_files
   local ops_root
   ops_root=$(resolve_ops_root) || die "ops root unresolved; cannot log approval"
   local log="$ops_root/state/approvals.log"
   [[ -f "$log" ]] || die "approvals log missing"
   grep -qF -- "$approval" "$log" || die "approval not found in ops approvals log"
+  # Bind the approval to this branch and file set, and refuse replay of a consumed approval.
+  local files_key
+  files_key=$(printf '%s\n' "${named[@]}" | LC_ALL=C sort | sha256sum | cut -c1-16)
+  approval_bound=0
+  while IFS= read -r aline; do
+    [[ " $aline " == *" branch $current_branch "* || " $aline " == *" branch=$current_branch "* ]] || continue
+    all_named=1
+    for f in "${named[@]}"; do
+      [[ " $aline " == *"$f"* ]] || { all_named=0; break; }
+    done
+    [[ $all_named -eq 1 ]] && { approval_bound=1; break; }
+  done < <(grep -F -- "$approval" "$log" || true)
+  [[ $approval_bound -eq 1 ]] || die "approval is not recorded for branch $current_branch and every named file"
+  if grep -F -- "agent-sdlc ship ok" "$log" | grep -qF -- "$approval"; then
+    die "approval already consumed by an earlier ship"
+  fi
 
+  # Stage the named paths first, then validate exactly the index content that will be committed.
+  stage_named
+  local f
+  for f in "${named[@]}"; do
+    git --literal-pathspecs diff --quiet -- "$f" || die "unstaged changes remain in '$f'"
+  done
+  bash "$here/gates/check-leanctx-hygiene.sh" >/dev/null 2>&1 || die "lean-ctx hygiene gate failed on staged files"
+  bash "$here/gates/check-gitleaks.sh" --staged >/dev/null 2>&1 || die "staged gitleaks gate failed"
   local rc=0
   run_validate || rc=$?
   [[ $rc -eq 0 ]] || die "validate.sh failed (receipt: $git_dir/thunderstone-gate-last.log)"
   bash "$here/gates/check-gitleaks.sh" >/dev/null 2>&1 || die "gitleaks gate failed"
 
-  printf '%s | agent-sdlc ship | branch %s | files %s | approval %s\n' \
-    "$(date -Iseconds)" "$current_branch" "$(IFS=,; echo "${named[*]}")" "$approval" >>"$log"
-
-  git commit -m "$message" -- "${named[@]}"
+  git --literal-pathspecs commit -m "$message" --only -- "${named[@]}"
   git push -u origin "HEAD:refs/heads/$current_branch"
   local body="$git_dir/agent-sdlc-pr-body.md"
   [[ -f "$body" ]] || printf '%s\n' "$message" >"$body"
   local url
   url=$(gh pr create --draft --title "${title:-$message}" --body-file "$body")
+  printf '%s | agent-sdlc ship ok | branch %s | files %s | files-key %s | approval %s\n' \
+    "$(date -Iseconds)" "$current_branch" "$(IFS=,; echo "${named[*]}")" "$files_key" "$approval" >>"$log"
   local out="$git_dir/agent-sdlc-ship.json"
   jq -cn --arg sha "$(git rev-parse HEAD)" --arg branch "$current_branch" --arg url "$url" \
-    --argjson files "$(printf '%s\n' "${named[@]}" | jq -R . | jq -sc 'map(select(length > 0))')" \
+    --argjson files "$(printf '%s\0' "${named[@]}" | jq -Rs 'split("\u0000") | map(select(length > 0))')" \
     '{status:"shipped",mode:"ship",sha:$sha,branch:$branch,files:$files,draft_pr:$url}' >"$out"
   echo "status: shipped"
   echo "draft_pr: $url"

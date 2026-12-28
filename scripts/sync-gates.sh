@@ -25,7 +25,7 @@ mirror="$here/templates/sdlc-gates"
 
 list_files() {
   local base=$1 f
-  for f in .husky/pre-commit .husky/pre-push .gitleaks.toml scripts/validate.sh scripts/agent-sdlc.sh .github/workflows/ci.yml; do
+  for f in .husky/pre-commit .husky/pre-push .gitleaks.toml scripts/validate.sh scripts/agent-sdlc.sh scripts/handoff.sh scripts/check-hygiene.sh .github/workflows/ci.yml; do
     printf '%s\n' "$f"
   done
   if [[ -d "$base/scripts/gates" ]]; then
@@ -41,6 +41,7 @@ compare() {
     if [[ ! -f "$l/$f" ]]; then echo "drift: $label missing source $f"; drift=1
     elif [[ ! -f "$r/$f" ]]; then echo "drift: $label missing $f"; drift=1
     elif ! cmp -s "$l/$f" "$r/$f"; then echo "drift: $label differs $f"; drift=1
+    elif [[ -x "$l/$f" && ! -x "$r/$f" ]]; then echo "drift: $label not executable $f"; drift=1
     fi
   done < <( { list_files "$l"; list_files "$r"; } | sort -u )
 }
@@ -57,7 +58,23 @@ if [[ -n "$target" ]]; then
   [[ -d "$target" ]] || { echo "sync-gates: target not found" >&2; exit 2; }
   target=$(cd "$target" && pwd)
   compare "$mirror" "$target" "target-vs-mirror"
+  if [[ ! -f "$target/templates/sdlc-gates/GATE-VERSION" ]]; then
+    echo "drift: target-vs-mirror missing templates/sdlc-gates/GATE-VERSION"; drift=1
+  elif ! cmp -s "$mirror/GATE-VERSION" "$target/templates/sdlc-gates/GATE-VERSION"; then
+    echo "drift: target-vs-mirror differs templates/sdlc-gates/GATE-VERSION"; drift=1
+  fi
 fi
+
+# Refuse to write through symlinks: every destination component must be a real path.
+no_symlink_dest() {
+  local base=$1 rel=$2 cur=$1 part
+  local IFS=/
+  for part in $rel; do
+    cur="$cur/$part"
+    if [[ -L "$cur" ]]; then echo "sync-gates: refusing symlink in target path: $rel" >&2; return 1; fi
+  done
+  return 0
+}
 
 if [[ "$mode" != apply ]]; then
   if [[ $drift -eq 0 ]]; then echo "sync-gates: in sync ($(cat "$mirror/GATE-VERSION"))"; fi
@@ -77,10 +94,16 @@ tbranch=$(git -C "$target" branch --show-current 2>/dev/null || true)
 case "$tbranch" in
   ""|main|master) echo "sync-gates: refusing --apply on '${tbranch:-detached HEAD}'; use a feature branch" >&2; exit 1 ;;
 esac
+apply_list=$( { list_files "$mirror"; echo templates/sdlc-gates/GATE-VERSION; } )
+while IFS= read -r f; do
+  no_symlink_dest "$target" "$f" || exit 1
+  no_symlink_dest "$target" "$(dirname "$f")" || exit 1
+done <<<"$apply_list"
 while IFS= read -r f; do
   mkdir -p "$target/$(dirname "$f")"
-  cp "$mirror/$f" "$target/$f"
-done < <(list_files "$mirror")
-mkdir -p "$target/templates/sdlc-gates"
-cp "$mirror/GATE-VERSION" "$target/templates/sdlc-gates/GATE-VERSION"
+  src="$mirror/$f"
+  [[ "$f" == templates/sdlc-gates/GATE-VERSION ]] && src="$mirror/GATE-VERSION"
+  cp "$src" "$target/$f"
+  if [[ -x "$src" || "$f" == .husky/* ]]; then chmod 755 "$target/$f"; else chmod 644 "$target/$f"; fi
+done <<<"$apply_list"
 echo "sync-gates: applied $(cat "$mirror/GATE-VERSION") to $tbranch (not committed)"

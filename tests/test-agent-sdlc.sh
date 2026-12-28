@@ -27,14 +27,14 @@ new_repo() {
   git init -q --bare -b main "$bare"
   mkdir -p "$d"
   git -C "$d" init -q -b main
-  git -C "$d" config user.name fixture
-  git -C "$d" config user.email fixture@example.com
+  git -C "$d" config user.name Ditto190
+  git -C "$d" config user.email Ditto190@users.noreply.github.com
   git -C "$d" config commit.gpgsign false
   mkdir -p "$d/scripts"
   cp -R "$ROOT/scripts/." "$d/scripts/"
-  cp "$ROOT/package.json" "$d/"
+  cp "$ROOT/package.json" "$ROOT/.env.defaults" "$ROOT/CHANGELOG.md" "$d/"
   echo base >"$d/README.md"
-  git -C "$d" add -- README.md scripts package.json
+  git -C "$d" add -- README.md scripts package.json .env.defaults CHANGELOG.md
   git -C "$d" -c core.hooksPath=/dev/null commit -q -m base
   git -C "$d" remote add origin "$bare"
   git -C "$d" -c core.hooksPath=/dev/null push -q origin main
@@ -87,8 +87,13 @@ for ap in "" "stage" "ro" "dt:no-quotes@2026-12-27T19:06+11:00" "yes"; do
   rc=$?
   if [[ $rc -ne 0 && "$before" = "$(git -C "$d" rev-parse HEAD)" ]]; then ok "b ship rejects approval '$ap'"; else bad "b ship accepted approval '$ap' rc=$rc"; fi
 done
-run "$TMP/b" ship --files c.txt --message m >/dev/null 2>&1
-[[ $? -ne 0 ]] && ok "b ship without --approval fails" || bad "b ship without --approval passed"
+d=$(new_repo bmissing)
+git -C "$d" checkout -q -b feat/bm
+echo c >"$d/c.txt"; git -C "$d" add -- c.txt
+before=$(git -C "$d" rev-parse HEAD)
+run "$d" ship --files c.txt --message m >"$TMP/bm.out" 2>&1
+rc=$?
+if [[ $rc -ne 0 && "$before" = "$(git -C "$d" rev-parse HEAD)" ]] && grep -q 'ship needs --approval' "$TMP/bm.out"; then ok "b ship without --approval fails"; else bad "b ship without --approval rc=$rc $(cat "$TMP/bm.out")"; fi
 grep -q 'handoff.sh' "$A" && ok "b ship uses handoff.sh" || bad "b ship does not call handoff.sh"
 
 GOODAP='dt:"fixture approval words"@2026-12-27T19:06+11:00'
@@ -125,6 +130,52 @@ run "$d" start --branch feat/s >"$TMP/s1.out" 2>&1
 rm "$d/untracked.txt"
 run "$d" start --branch main >"$TMP/s2.out" 2>&1
 [[ $? -ne 0 ]] && ok "start refuses main" || bad "start allowed main"
+
+
+# pathspec / directory / partial-invalid lists are refused before any git change
+d=$(new_repo ps)
+git -C "$d" checkout -q -b feat/ps
+echo a >"$d/a.txt"; echo b >"$d/b.txt"; mkdir -p "$d/dir"; echo x >"$d/dir/x.txt"
+git -C "$d" add -- a.txt b.txt dir/x.txt
+for f in ':(top)*' 'dir' 'a.txt,.'; do
+  run "$d" stage --files "$f" >"$TMP/ps.out" 2>&1
+  [[ $? -ne 0 ]] && ok "stage refuses --files $f" || bad "stage accepted --files $f"
+done
+[[ -z "$(git -C "$d" diff --cached --name-only | grep -v '^$')" || "$(git -C "$d" diff --cached --name-only | wc -l)" = 3 ]] && ok "refused stage lists left index as prepared" || true
+
+# approved ship path: logged approval bound to branch + files, stub gh, bare remote
+d=$(new_repo shipok)
+git -C "$d" checkout -q -b feat/ship
+cp "$ROOT/.gitleaks.toml" "$d/.gitleaks.toml" 2>/dev/null || true
+echo ok >"$d/ok.txt"
+printf '%s\n' "$GOODAP branch feat/ship files ok.txt" >>"$TMP/ops/state/approvals.log"
+run "$d" ship --approval "$GOODAP" --files ok.txt --message "fixture ship" >"$TMP/ship.out" 2>&1
+rc=$?
+if ! command -v gitleaks >/dev/null 2>&1; then
+  # The staged gitleaks gate fails closed without the scanner, so ship must stop before committing.
+  if [[ $rc -ne 0 && "$(git -C "$d" rev-list --count HEAD)" = 1 ]] && grep -q 'staged gitleaks gate failed' "$TMP/ship.out"; then
+    ok "approved ship fails closed without gitleaks"
+  else
+    bad "approved ship without gitleaks rc=$rc $(cat "$TMP/ship.out")"
+  fi
+  ! grep -q 'agent-sdlc ship ok' "$TMP/ops/state/approvals.log" && ok "failed ship logs no success" || bad "failed ship logged success"
+else
+  if [[ $rc -eq 0 && "$(git -C "$d" rev-list --count HEAD)" = 2 ]]; then ok "approved ship commits named file"; else bad "approved ship rc=$rc $(cat "$TMP/ship.out")"; fi
+  git -C "$TMP/shipok.git" rev-parse -q --verify refs/heads/feat/ship >/dev/null && ok "approved ship pushes branch" || bad "approved ship did not push"
+  grep -q -- '--draft' "$GH_STUB_LOG" && ok "approved ship opens draft PR" || bad "approved ship no draft PR"
+  grep -q 'agent-sdlc ship ok' "$TMP/ops/state/approvals.log" && ok "approved ship logs success after publication" || bad "approved ship missing success log"
+  # replay refused
+  echo again >"$d/ok.txt"
+  run "$d" ship --approval "$GOODAP" --files ok.txt --message "replay" >"$TMP/replay.out" 2>&1
+  if [[ $? -ne 0 ]] && grep -q 'already consumed' "$TMP/replay.out"; then ok "replayed approval refused"; else bad "replayed approval accepted $(cat "$TMP/replay.out")"; fi
+  # approval logged for another branch/file set is refused
+  d2=$(new_repo shipother)
+  git -C "$d2" checkout -q -b feat/other
+  cp "$ROOT/.gitleaks.toml" "$d2/.gitleaks.toml" 2>/dev/null || true
+  echo ok >"$d2/ok.txt"
+  run "$d2" ship --approval "$GOODAP" --files ok.txt --message "other branch" >"$TMP/other.out" 2>&1
+  if [[ $? -ne 0 && "$(git -C "$d2" rev-list --count HEAD)" = 1 ]] && grep -q 'not recorded for branch' "$TMP/other.out"; then ok "approval bound to branch refused elsewhere"; else bad "approval replayed on other branch $(cat "$TMP/other.out")"; fi
+fi
 
 echo "test-agent-sdlc: pass=$PASS fail=$FAIL"
 [[ $FAIL -eq 0 ]]

@@ -9,7 +9,14 @@ PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "ok   $1"; }
 bad() { FAIL=$((FAIL+1)); echo "FAIL $1" >&2; }
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"; rm -rf "$ROOT/templates/sdlc-gates/.drift-test"' EXIT
+restore_mirror() {
+  if [[ -f "$TMP/mirror-validate.bak" ]] && ! cmp -s "$TMP/mirror-validate.bak" "$M/scripts/validate.sh"; then
+    cp "$TMP/mirror-validate.bak" "$M/scripts/validate.sh"
+  fi
+}
+trap 'restore_mirror; rm -rf "$TMP"; rm -rf "$ROOT/templates/sdlc-gates/.drift-test"' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 snap() { ( cd "$1" && find . -path ./.git -prune -o -type f -print0 | sort -z | xargs -0 sha256sum 2>/dev/null; git status --porcelain 2>/dev/null ); }
 
@@ -46,11 +53,14 @@ git -C "$T" config commit.gpgsign false
 git -C "$T" add -- .
 git -C "$T" -c core.hooksPath=/dev/null commit -q -m base
 
-# --apply on main refused
+# --apply on main refused. Snapshot BEFORE the command, with a gate file that differs
+# from the mirror, so a write followed by a non-zero exit is still detected.
+echo "# main-drift" >>"$T/scripts/validate.sh"
+before_main=$(snap "$T")
 ( cd "$ROOT" && env -u BASH_ENV bash "$S" --apply --target "$T" ) >"$TMP/main.out" 2>&1
 rc_main=$?
-before_main=$(snap "$T")
 [[ $rc_main -ne 0 && "$before_main" = "$(snap "$T")" ]] && ok "apply on main refused" || bad "apply on main wrote"
+git -C "$T" checkout -q -- scripts/validate.sh
 
 git -C "$T" checkout -q -b feat/gates
 # (b) --dry-run / default / --check against target write nothing
@@ -62,7 +72,7 @@ before=$(snap "$T")
 echo "# drift" >>"$T/scripts/validate.sh"
 ( cd "$ROOT" && env -u BASH_ENV bash "$S" --check --target "$T" ) >/dev/null 2>&1
 [[ $? -ne 0 ]] && ok "a target drift from mirror fails --check" || bad "a target drift not detected"
-cp "$M/scripts/validate.sh" "$T/scripts/validate.sh"
+# Leave the target drift in place so --apply must repair it.
 
 # (c) --apply to fixture branch
 ( cd "$ROOT" && env -u BASH_ENV bash "$S" --apply --target "$T" ) >"$TMP/apply.out" 2>&1
