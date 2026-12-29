@@ -1,0 +1,11 @@
+# gitleaks config for thunderstone-starter.
+# Allowlist holds documented test fixtures only. Never add real credentials here.
+title = "thunderstone-starter"
+
+[extend]
+useDefault = true
+
+# Scoped to the one fixture file path, so any other finding in that historical commit is still reported.
+[[allowlists]]
+description = "Documented fake fixture from the selection-toolkit test in historical commit c71e34a (scripts/tests/select-test.sh, since removed; previously listed in .gitleaksignore). Not a secret."
+paths = ['''scripts/tests/select-test\.sh$''']

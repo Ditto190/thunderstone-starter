@@ -1,0 +1,2 @@
+npm test || exit 1
+bash scripts/gates/check-gitleaks.sh || exit 1

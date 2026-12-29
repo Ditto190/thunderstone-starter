@@ -28,6 +28,7 @@ email_allow='@(users\.noreply\.github\.com|noreply\.github\.com|example\.(com|or
 
 while IFS= read -r -d '' file; do
   [ "$file" = "$self" ] && continue
+  [ "$file" = "templates/sdlc-gates/scripts/check-hygiene.sh" ] && continue  # export mirror of this script
   [ -f "$file" ] || continue
   grep -Iq . "$file" 2>/dev/null || continue
   for rule in "${rules[@]}"; do

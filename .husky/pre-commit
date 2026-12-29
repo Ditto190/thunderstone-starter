@@ -1,1 +1,3 @@
-npm test
+npm test || exit 1
+bash scripts/gates/check-gitleaks.sh --staged || exit 1
+bash scripts/gates/check-leanctx-hygiene.sh || exit 1
